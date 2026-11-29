@@ -517,9 +517,19 @@ const statusPill = (s) =>
   let current = null; // the AC being applied for
   let resetInfo = null;
 
-  const doneChips = (done) => DATA.preventiveTypes
-    .map((t) => `<span class="chip-ps ${done.includes(t.value) ? "is-done" : ""}" title="${esc(t.label)}${done.includes(t.value) ? " – raised" : ""}">PS${t.value}</span>`)
+  // PS badges: grey = not raised, yellow = raised but not completed, green = completed.
+  const doneChips = (a) => DATA.preventiveTypes
+    .map((t) => {
+      const completed = a.completed?.includes(t.value);
+      const raised = a.done.includes(t.value);
+      const cls = completed ? "is-done" : raised ? "is-open" : "";
+      const note = completed ? " – completed" : raised ? " – raised, not completed yet" : "";
+      return `<span class="chip-ps ${cls}" title="${esc(t.label)}${note}">PS${t.value}</span>`;
+    })
     .join("");
+
+  // Preventive service status: green only when completed, yellow until then.
+  const psPill = (s) => `<span class="pill ${s.completed ? "pill-done" : "pill-open"}">${esc(s.status)}</span>`;
 
   const columns = {
     acs: [
@@ -528,17 +538,17 @@ const statusPill = (s) =>
       { label: "In-charge", render: (a) => dash(a.inCharge) },
       { label: "School", render: (a) => dash(a.school) },
       { label: "AMC till", render: (a) => dash(a.amcEnd) },
-      { label: "Raised", render: (a) => `<span class="chips">${doneChips(a.done)}</span>` },
+      { label: "Raised", render: (a) => `<span class="chips">${doneChips(a)}</span>` },
     ],
     services: [
       { label: "Reference", render: (s) => `<span class="font-monospace fw-semibold">${esc(s.ref)}</span>` },
       { label: "CREW No.", render: (s) => `<span class="font-monospace">${esc(s.crewSerialNumber)}</span>` },
       { label: "Place", render: (s) => dash(s.place) },
       { label: "Type", render: (s) => esc(s.serviceType) },
-      { label: "Status", render: (s) => statusPill(s.status) },
+      { label: "Status", render: (s) => psPill(s) },
       { label: "Technician", render: (s) => dash(s.technician) },
       { label: "Requested", render: (s) => `${dash(s.requestedOn)}<div class="small text-muted-2">${esc(s.requestedBy)}</div>` },
-      { label: "Closed", render: (s) => (s.closedOn ? `${esc(s.closedOn)}${s.receiptUrl ? `<div><a href="${esc(s.receiptUrl)}" target="_blank" rel="noopener">Receipt</a></div>` : ""}` : "—") },
+      { label: "Completed", render: (s) => (s.closedOn || s.receiptUrl ? `${dash(s.closedOn)}${s.receiptUrl ? `<div><a href="${esc(s.receiptUrl)}" target="_blank" rel="noopener">Receipt</a></div>` : ""}` : "—") },
     ],
   };
 
@@ -639,7 +649,7 @@ const statusPill = (s) =>
     try {
       resetInfo = await api("/admin/api/preventive/reset-status");
       btn.disabled = !resetInfo.enabled;
-      btn.title = resetInfo.reason || `Download and empty the ${resetInfo.fyLabel} register`;
+      btn.title = resetInfo.reason || "Download all preventive service data as CSV, then empty the register";
       note.textContent = resetInfo.lastReset
         ? `Last reset ${resetInfo.lastReset.at} by ${resetInfo.lastReset.by}`
         : resetInfo.reason || "";

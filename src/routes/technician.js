@@ -5,6 +5,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { query, withTransaction } from "../db.js";
+import { IMAGE_MIME, checkReceiptPhoto, compressImage } from "../image-pipeline.js";
 import { STATUS, PS_STATUS, sectionLabel, normalizeCrewSerial, arnFromParam, arnPath } from "../constants.js";
 import {
   PASSCODE_LENGTH,
@@ -19,8 +20,10 @@ import {
 export const RECEIPT_DIR = path.resolve("uploads", "receipts");
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
 
-// Receipts are photos taken with the phone camera.
-const RECEIPT_MIME = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]);
+// Receipts are photos taken with the phone camera. Each is checked (clear
+// enough, and for job cards the ARN printed on it must match) and compressed
+// before it is saved; see src/image-pipeline.js.
+const RECEIPT_MIME = IMAGE_MIME;
 
 const receiptUpload = multer({
   storage: multer.diskStorage({
@@ -127,7 +130,7 @@ async function openJobsFor(tech) {
   const services = ps.map((r) => ({
     kind: "preventive",
     arn: r.ref,
-    action: `/technician/preventive-services/${encodeURIComponent(r.ref)}/receipt`,
+    action: `/technician/preventive-services/${arnPath(r.ref)}/receipt`,
     serviceType: `Preventive Service ${r.service_type}`,
     indentor: r.requester_name,
     contact: r.requester_contact,
@@ -213,11 +216,12 @@ function takeFlash(req, res) {
 const ERRORS = {
   nofile: "Please take a photo of the signed receipt.",
   notfound: "This job is not assigned to you, or it is already closed.",
-  upload: "The photo could not be uploaded. Please take it again.",
+  upload: "The photo could not be uploaded. Please take it again (JPG or PNG photo).",
 };
 
-const fail = (res, code) => {
-  setFlash(res, { type: "error", code });
+// message: a specific reason (e.g. from the photo check) shown instead of the code's text.
+const fail = (res, code, message) => {
+  setFlash(res, { type: "error", code, ...(message ? { message: String(message).slice(0, 400) } : {}) });
   res.redirect("/technician");
 };
 
@@ -229,7 +233,7 @@ router.get("/", requireTechnician, async (req, res, next) => {
       jobs: await openJobsFor(req.technician),
       sectionName: sectionLabel(req.technician.section),
       done: flash?.type === "done" ? flash.arn : null,
-      error: flash?.type === "error" ? ERRORS[flash.code] ?? null : null,
+      error: flash?.type === "error" ? flash.message ?? ERRORS[flash.code] ?? null : null,
     });
   } catch (err) {
     next(err);
@@ -240,13 +244,18 @@ router.get("/", requireTechnician, async (req, res, next) => {
 router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
   receiptUpload(req, res, async (uploadErr) => {
     const arn = arnFromParam(req.params.arn);
-    const file = req.file;
+    let file = req.file;
     const discard = () => file && fs.promises.unlink(file.path).catch(() => {});
 
     if (uploadErr) { await discard(); return fail(res, "upload"); }
     if (!file) return fail(res, "nofile");
 
     try {
+      // Is the photo usable, and is it the receipt of this ARN?
+      const problem = await checkReceiptPhoto(file.path, { arn });
+      if (problem) { await discard(); return fail(res, "photo", problem); }
+      file = await compressImage(file);
+
       const closed = await withTransaction(async (tx) => {
         // Lock the job card, and only if it is this technician's open job.
         const { rows } = await tx.query(
@@ -283,14 +292,20 @@ router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
 // Upload the signed receipt for a preventive service; this closes it.
 router.post("/preventive-services/:ref/receipt", requireTechnician, (req, res, next) => {
   receiptUpload(req, res, async (uploadErr) => {
-    const ref = String(req.params.ref).toUpperCase();
-    const file = req.file;
+    const ref = arnFromParam(req.params.ref);
+    let file = req.file;
     const discard = () => file && fs.promises.unlink(file.path).catch(() => {});
 
     if (uploadErr) { await discard(); return fail(res, "upload"); }
     if (!file) return fail(res, "nofile");
 
     try {
+      // Preventive service receipts have no printed reference yet, so only the
+      // photo quality is checked here (not the reference number).
+      const problem = await checkReceiptPhoto(file.path, { arn: ref, checkArn: false });
+      if (problem) { await discard(); return fail(res, "photo", problem); }
+      file = await compressImage(file);
+
       const { rowCount } = await query(
         `UPDATE preventive_services
             SET status = ?, closed_at = UTC_TIMESTAMP(3),

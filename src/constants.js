@@ -56,6 +56,9 @@ export const STORE_UNITS = [
   { value: "ft", label: "Feet", decimal: true },
   { value: "g", label: "Gram", decimal: true },
   { value: "sq inch", label: "Square Inch", decimal: true },
+  { value: "sq ft", label: "Square Feet", decimal: true },
+  { value: "sq m", label: "Square Metre", decimal: true },
+  { value: "Packets", label: "Number of Packets", decimal: false },
 ];
 
 // Application Reference Numbers: WS/<section code>/<7-digit counter>, e.g.

@@ -107,9 +107,20 @@
         <input type="search" class="form-control" id="invSearch" placeholder="Search by item code or name" aria-label="Search items" autocomplete="off">
         <button type="button" class="btn btn-solid theme-primary" id="invNewBtn"><i class="bi bi-plus-lg" aria-hidden="true"></i> Register new item</button>
       </div>
+      <!-- Keytag selection -->
+      <form class="keytag-bar" id="keytagForm" method="post" action="/store/api/keytags.pdf" target="_blank">
+        <input type="hidden" name="ids" id="keytagIds">
+        <span class="small" id="keytagCount">Select items to download their barcode keytags together.</span>
+        <span class="flex-grow-1"></span>
+        <button type="button" class="btn btn-subtle theme-secondary btn-sm" id="keytagClear" hidden>Clear selection</button>
+        <button type="submit" class="btn btn-solid theme-primary btn-sm" id="keytagDownload" disabled><i class="bi bi-upc" aria-hidden="true"></i> Download selected keytags</button>
+      </form>
       <div class="table-responsive">
         <table class="data-table inv-table">
-          <thead><tr><th>Item code</th><th>Item description</th><th class="text-end">Available</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+          <thead><tr>
+            <th class="inv-check"><input type="checkbox" class="checkbox" id="invSelectAll" aria-label="Select all items shown"></th>
+            <th>Item code</th><th>Item description</th><th class="text-end">Available</th><th><span class="visually-hidden">Actions</span></th>
+          </tr></thead>
           <tbody id="invRows"></tbody>
         </table>
       </div>
@@ -120,13 +131,9 @@
     <div data-inv-view="new" hidden>
       <button type="button" class="btn btn-subtle theme-secondary btn-sm mb-4" data-inv-back><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to list</button>
       <form id="newItemForm" novalidate>
-        <h3 class="h5 mb-4">Register new item</h3>
+        <h3 class="h5 mb-1" id="niTitle">Register new item</h3>
+        <p class="text-muted-2 small mb-4" id="niSub">The item code is assigned automatically.</p>
         <div class="flash flash-err" data-form-error role="alert" hidden></div>
-        <div class="field">
-          <label class="form-label" for="niCode">Item Code <span class="req">*</span></label>
-          <input type="text" class="form-control" id="niCode" name="code" maxlength="64" autocomplete="off" required>
-          <div class="invalid-feedback" data-for="code"></div>
-        </div>
         <div class="field">
           <label class="form-label" for="niName">Item Description <span class="req">*</span></label>
           <textarea class="form-control" id="niName" name="name" maxlength="255" rows="3" required></textarea>
@@ -145,14 +152,14 @@
           <div class="invalid-feedback" data-for="unit"></div>
         </div>
         <div class="field">
-          <label class="form-label" for="niMake">Make / Brand Name <span class="req">*</span></label>
+          <label class="form-label" for="niMake">Make / Brand Name <span class="req" id="niMakeReq">*</span></label>
           <input type="text" class="form-control" id="niMake" name="make" maxlength="120" autocomplete="off" required>
           <div class="invalid-feedback" data-for="make"></div>
         </div>
         <div class="form-actions">
           <span class="flex-grow-1"></span>
           <button type="button" class="btn btn-subtle theme-secondary" data-inv-back>Cancel</button>
-          <button type="submit" class="btn btn-solid theme-primary">Register item</button>
+          <button type="submit" class="btn btn-solid theme-primary" id="niSubmit">Register item</button>
         </div>
       </form>
     </div>

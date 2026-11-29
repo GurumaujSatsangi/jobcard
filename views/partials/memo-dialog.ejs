@@ -1,3 +1,4 @@
+<%# Memo record book. Used by the store and the admin; only the admin (canReset) can start a new memo year. %>
 <dialog class="dialog dialog-lg dialog-scrollable admin-dialog" id="memoDialog" aria-labelledby="memoTitle" data-api="<%= memoApi %>" data-login="<%= loginUrl %>">
   <div class="dialog-header">
     <h2 class="dialog-title" id="memoTitle">Memo record book</h2>
@@ -6,13 +7,20 @@
   <div class="dialog-body">
     <div data-memo-view="list">
       <div class="flash flash-ok" id="memoNote" role="status" hidden></div>
+      <div class="memo-year-bar">
+        <span>Memo year <strong id="memoYear">…</strong> · next memo number <strong class="font-monospace" id="memoNext">…</strong></span>
+        <% if (locals.canReset) { %>
+        <span class="flex-grow-1"></span>
+        <button type="button" class="btn btn-outline theme-danger btn-sm" id="memoResetBtn"><i class="bi bi-arrow-repeat" aria-hidden="true"></i> Reset for next year</button>
+        <% } %>
+      </div>
       <div class="toolbar">
-        <input type="search" class="form-control" id="memoSearch" placeholder="Search memos" aria-label="Search memos" autocomplete="off">
+        <input type="search" class="form-control" id="memoSearch" placeholder="Search by memo number, date or text" aria-label="Search memos" autocomplete="off">
         <button type="button" class="btn btn-solid theme-primary" id="memoNewBtn"><i class="bi bi-plus-lg" aria-hidden="true"></i> Add memo</button>
       </div>
       <div class="table-responsive">
         <table class="data-table memo-table">
-          <thead><tr><th>Memo date</th><th>Description</th></tr></thead>
+          <thead><tr><th>Memo no.</th><th>Memo date</th><th>Description</th></tr></thead>
           <tbody id="memoRows"></tbody>
         </table>
       </div>
@@ -22,7 +30,8 @@
     <div data-memo-view="new" hidden>
       <button type="button" class="btn btn-subtle theme-secondary btn-sm mb-4" data-memo-back><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to list</button>
       <form id="memoForm" novalidate>
-        <h3 class="h5 mb-4">Add memo</h3>
+        <h3 class="h5 mb-1">Add memo</h3>
+        <p class="text-muted-2 small mb-4">The memo number is assigned automatically. This memo will be <strong class="font-monospace" id="memoFormNext"></strong> (unless another memo is saved first).</p>
         <div class="flash flash-err" data-form-error role="alert" hidden></div>
         <div class="field">
           <label class="form-label" for="memoDate">Memo Date <span class="req">*</span></label>
@@ -43,3 +52,22 @@
     </div>
   </div>
 </dialog>
+
+<% if (locals.canReset) { %>
+<!-- Admin: confirm starting the next memo year -->
+<dialog class="dialog" id="memoResetDialog" aria-labelledby="memoResetTitle">
+  <div class="dialog-header">
+    <h2 class="dialog-title" id="memoResetTitle">Are you sure?</h2>
+    <button type="button" class="btn-close" data-memo-reset="no" aria-label="Close"></button>
+  </div>
+  <div class="dialog-body">
+    <p>The memo year will change from <strong id="memoResetFrom"></strong> to <strong id="memoResetTo"></strong>, and memo numbers will start again from <strong class="font-monospace" id="memoResetFirst"></strong>.</p>
+    <p class="text-muted-2 small mb-0">Memos already saved keep their numbers. This can't be undone.</p>
+    <div class="flash flash-err mt-3" id="memoResetError" role="alert" hidden></div>
+  </div>
+  <div class="dialog-footer">
+    <button type="button" class="btn btn-subtle theme-secondary" data-memo-reset="no">Cancel</button>
+    <button type="button" class="btn btn-solid theme-danger" data-memo-reset="yes" id="memoResetConfirm">Yes, reset</button>
+  </div>
+</dialog>
+<% } %>

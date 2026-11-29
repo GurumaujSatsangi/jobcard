@@ -1,5 +1,9 @@
 // Memo record book (store and admin dashboards). List of all memos (newest
-// memo date first) and a form to add one. The dialog says which API to use.
+// memo date first) and a form to add one. Memo numbers (WS/2026-27/0001) are
+// assigned by the server. The dialog says which API to use; on the admin
+// dashboard a "Reset for next year" button starts the next memo year.
+import { Dialog } from "/vendor/bootstrap/js/bootstrap.bundle.min.js";
+
 const $ = (id) => document.getElementById(id);
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -10,6 +14,7 @@ const dialog = $("memoDialog");
 const API = dialog.dataset.api;
 const LOGIN = dialog.dataset.login;
 let memos = [];
+let status = null; // { year, nextYear, nextNumber }
 
 async function api(url, { method = "GET", body } = {}) {
   const res = await fetch(url, {
@@ -39,7 +44,8 @@ async function loadList() {
   $("memoMsg").innerHTML = '<div class="list-msg">Loading…</div>';
   $("memoRows").innerHTML = "";
   try {
-    memos = await api(API);
+    ({ memos, status } = await api(API));
+    renderStatus();
     renderList();
   } catch (err) {
     $("memoMsg").innerHTML = `<div class="list-msg text-danger">${esc(err.message)}</div>`;
@@ -48,16 +54,24 @@ async function loadList() {
 
 function renderList() {
   const q = $("memoSearch").value.trim().toLowerCase();
-  const list = memos.filter((m) => !q || m.description.toLowerCase().includes(q) || day(m.memoDate).toLowerCase().includes(q));
+  const list = memos.filter((m) => !q || m.description.toLowerCase().includes(q) || day(m.memoDate).toLowerCase().includes(q)
+    || (m.memoNo ?? "").toLowerCase().includes(q));
   $("memoMsg").innerHTML = !memos.length
     ? '<div class="list-msg">No memos yet. Use <strong>Add memo</strong> to record the first one.</div>'
     : !list.length ? `<div class="list-msg">No memos match "${esc(q)}".</div>` : "";
   $("memoRows").innerHTML = list.map((m) => `
     <tr>
-      <td class="text-nowrap"><strong>${esc(day(m.memoDate))}</strong></td>
+      <td class="text-nowrap font-monospace fw-semibold">${esc(m.memoNo ?? "—")}</td>
+      <td class="text-nowrap">${esc(day(m.memoDate))}</td>
       <td><div class="memo-text">${esc(m.description)}</div>
         <div class="small text-muted-2 mt-1">Added by ${esc(m.addedBy)} · ${esc(m.addedAt)}</div></td>
     </tr>`).join("");
+}
+
+function renderStatus() {
+  $("memoYear").textContent = status.year;
+  $("memoNext").textContent = status.nextNumber;
+  $("memoFormNext").textContent = status.nextNumber;
 }
 
 $("memoSearch").addEventListener("input", renderList);
@@ -113,7 +127,7 @@ form.addEventListener("submit", async (e) => {
     const memo = await api(API, { method: "POST", body });
     await loadList();
     show("list");
-    note(`Memo dated ${day(memo.memoDate)} saved.`);
+    note(`Memo ${memo.memoNo} dated ${day(memo.memoDate)} saved.`);
   } catch (err) {
     showErrors(err);
   } finally {
@@ -121,6 +135,40 @@ form.addEventListener("submit", async (e) => {
     btn.innerHTML = label;
   }
 });
+
+/* ---------- admin: start the next memo year ---------- */
+
+const resetBtn = $("memoResetBtn");
+if (resetBtn) {
+  const confirmEl = $("memoResetDialog");
+  const confirmDialog = Dialog.getOrCreateInstance(confirmEl);
+  resetBtn.addEventListener("click", () => {
+    if (!status) return;
+    $("memoResetFrom").textContent = status.year;
+    $("memoResetTo").textContent = status.nextYear;
+    $("memoResetFirst").textContent = `WS/${status.nextYear}/0001`;
+    $("memoResetError").hidden = true;
+    confirmDialog.show();
+  });
+  confirmEl.addEventListener("click", async (e) => {
+    const choice = e.target.closest("[data-memo-reset]")?.dataset.memoReset;
+    if (choice === "no") return confirmDialog.hide();
+    if (choice !== "yes") return;
+    const btn = $("memoResetConfirm");
+    btn.disabled = true;
+    try {
+      status = await api(`${API}/reset`, { method: "POST" });
+      renderStatus();
+      confirmDialog.hide();
+      note(`Memo year is now ${status.year}. The next memo will be ${status.nextNumber}.`);
+    } catch (err) {
+      $("memoResetError").textContent = err.message;
+      $("memoResetError").hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
 
 /* ---------- open ---------- */
 

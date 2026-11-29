@@ -49,31 +49,69 @@ async function loadList() {
   }
 }
 
+const selected = new Set(); // item ids ticked for keytag download
+let shown = [];             // items currently listed (after search)
+
 function renderList() {
   const q = $("invSearch").value.trim().toLowerCase();
-  const list = state.items.filter((i) => !q || i.code.toLowerCase().includes(q) || i.name.toLowerCase().includes(q));
+  shown = state.items.filter((i) => !q || i.code.toLowerCase().includes(q) || i.name.toLowerCase().includes(q));
   $("invMsg").innerHTML = !state.items.length
     ? '<div class="list-msg">No items yet. Use <strong>Register new item</strong> to add the first one.</div>'
-    : !list.length ? `<div class="list-msg">No items match "${esc(q)}".</div>` : "";
-  $("invRows").innerHTML = list.map((i) => `
-    <tr>
+    : !shown.length ? `<div class="list-msg">No items match "${esc(q)}".</div>` : "";
+  $("invRows").innerHTML = shown.map((i) => `
+    <tr class="${selected.has(i.id) ? "is-selected" : ""}">
+      <td class="inv-check"><input type="checkbox" class="checkbox" data-select="${i.id}" ${selected.has(i.id) ? "checked" : ""} aria-label="Select ${esc(i.code)} for keytag download"></td>
       <td class="font-monospace text-nowrap">${esc(i.code)}</td>
       <td>${esc(i.name)}${i.make ? `<div class="small text-muted-2">${esc(i.make)}</div>` : ""}</td>
       <td class="text-end text-nowrap ${Number(i.available) > 0 ? "" : "text-danger"}"><strong>${esc(i.available)}</strong> ${esc(i.unit)}</td>
       <td class="text-end">
         <span class="row-actions">
           <button type="button" class="btn btn-outline theme-primary btn-sm" data-add="${i.id}"><i class="bi bi-plus-circle" aria-hidden="true"></i> Add inventory record</button>
+          <a class="btn btn-subtle theme-secondary btn-sm" href="/store/api/items/${i.id}/keytag.png" download
+             title="Download the barcode keytag (PNG) for ${esc(i.code)}"><i class="bi bi-upc" aria-hidden="true"></i> Keytag</a>
           <a class="btn btn-subtle theme-secondary btn-sm" href="/store/api/items/${i.id}/issues.pdf" target="_blank" rel="noopener"
              title="PDF of the ARNs ${esc(i.code)} was issued to"><i class="bi bi-file-earmark-pdf" aria-hidden="true"></i> Issued ARNs</a>
+          <button type="button" class="btn btn-subtle theme-secondary btn-sm" data-edit="${i.id}">Edit</button>
         </span>
       </td>
     </tr>`).join("");
+  syncSelection();
+}
+
+// Keytag selection bar + "select all shown" box.
+function syncSelection() {
+  const n = selected.size;
+  $("keytagCount").innerHTML = n
+    ? `<strong>${n}</strong> item${n === 1 ? "" : "s"} selected for keytags`
+    : "Select items to download their barcode keytags together.";
+  $("keytagDownload").disabled = !n;
+  $("keytagClear").hidden = !n;
+  $("keytagIds").value = [...selected].join(",");
+  const all = $("invSelectAll");
+  const ticked = shown.filter((i) => selected.has(i.id)).length;
+  all.checked = shown.length > 0 && ticked === shown.length;
+  all.indeterminate = ticked > 0 && ticked < shown.length;
 }
 
 $("invSearch").addEventListener("input", renderList);
+$("invRows").addEventListener("change", (e) => {
+  const id = Number(e.target.dataset.select);
+  if (!id) return;
+  if (e.target.checked) selected.add(id); else selected.delete(id);
+  e.target.closest("tr").classList.toggle("is-selected", e.target.checked);
+  syncSelection();
+});
+$("invSelectAll").addEventListener("change", (e) => {
+  for (const i of shown) { if (e.target.checked) selected.add(i.id); else selected.delete(i.id); }
+  renderList();
+});
+$("keytagClear").addEventListener("click", () => { selected.clear(); renderList(); });
+
 $("invRows").addEventListener("click", (e) => {
-  const id = Number(e.target.closest("[data-add]")?.dataset.add);
-  if (id) openPurchase(id);
+  const add = Number(e.target.closest("[data-add]")?.dataset.add);
+  if (add) return openPurchase(add);
+  const edit = Number(e.target.closest("[data-edit]")?.dataset.edit);
+  if (edit) openItemForm(state.items.find((i) => i.id === edit));
 });
 
 /* ---------- form helpers ---------- */
@@ -108,13 +146,29 @@ async function submitting(form, fn) {
 
 /* ---------- register new item ---------- */
 
-$("invNewBtn").addEventListener("click", () => {
+// Same form for registering (code assigned automatically) and editing.
+let editingItem = null;
+function openItemForm(item = null) {
+  editingItem = item;
   const form = $("newItemForm");
   form.reset();
   clearErrors(form);
+  $("niTitle").textContent = item ? `Edit item ${item.code}` : "Register new item";
+  $("niSub").textContent = item ? "The item code can't be changed." : "The item code is assigned automatically.";
+  $("niSubmit").textContent = item ? "Save changes" : "Register item";
+  $("niMakeReq").hidden = Boolean(item);
+  if (item) {
+    $("niName").value = item.name;
+    $("niMake").value = item.make ?? "";
+    const radio = form.querySelector(`[name="unit"][value="${CSS.escape(item.unit)}"]`);
+    if (radio) radio.checked = true;
+  }
+  note("");
   show("new");
-  setTimeout(() => $("niCode").focus(), 50);
-});
+  setTimeout(() => $("niName").focus(), 50);
+}
+
+$("invNewBtn").addEventListener("click", () => openItemForm());
 
 $("newItemForm").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -122,16 +176,19 @@ $("newItemForm").addEventListener("submit", (e) => {
   clearErrors(form);
   const data = Object.fromEntries(new FormData(form));
   const errors = {};
-  if (!data.code?.trim()) errors.code = "Item code is required.";
   if (!data.name?.trim()) errors.name = "Item description is required.";
   if (!data.unit) errors.unit = "Choose the unit of measurement.";
-  if (!data.make?.trim()) errors.make = "Make / brand name is required.";
+  if (!editingItem && !data.make?.trim()) errors.make = "Make / brand name is required.";
   if (Object.keys(errors).length) return showErrors(form, { message: "Please fill in the highlighted fields.", errors });
   submitting(form, async () => {
-    const item = await api("/store/api/items", { method: "POST", body: data });
+    const item = editingItem
+      ? await api(`/store/api/items/${editingItem.id}`, { method: "PUT", body: data })
+      : await api("/store/api/items", { method: "POST", body: data });
     await loadList();
     show("list");
-    note(`${item.code} registered. Use "Add inventory record" to add its stock.`);
+    note(editingItem
+      ? `${item.code} updated.`
+      : `${item.code} registered. Use "Add inventory record" to add its stock, or "Keytag" for its barcode.`);
   });
 });
 
@@ -167,8 +224,8 @@ function renderPurchase() {
     <td class="text-end text-nowrap">${esc(p.quantity)} ${esc(i.unit)}</td>
     <td class="text-end text-nowrap">${p.rate ? `₹${esc(p.rate)}` : "—"}</td>
     <td class="text-nowrap">${[
-      p.poFile && `<a href="${p.poFile}" target="_blank" rel="noopener">PO / Indent</a>`,
-      p.invoiceFile && `<a href="${p.invoiceFile}" target="_blank" rel="noopener">Invoice</a>`,
+      p.poFile && `<a href="${esc(p.poFile)}" target="_blank" rel="noopener">PO / Indent</a>`,
+      p.invoiceFile && `<a href="${esc(p.invoiceFile)}" target="_blank" rel="noopener">Invoice</a>`,
     ].filter(Boolean).join(" · ") || "—"}</td>
     <td>${dash(p.remarks)}</td></tr>`).join("");
 }

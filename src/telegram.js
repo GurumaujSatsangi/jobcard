@@ -45,6 +45,13 @@ async function getBotUsername() {
   return botUsername;
 }
 
+// The bot's @username for links and instructions (falls back to the known name).
+export const DEFAULT_BOT_USERNAME = "IACS_Job_Card_Alerts_Bot";
+export async function botUsernameForLinks() {
+  if (!telegramConfigured()) return DEFAULT_BOT_USERNAME;
+  try { return await getBotUsername(); } catch { return botUsername ?? DEFAULT_BOT_USERNAME; }
+}
+
 // ---------- reading updates ----------
 
 async function handleUpdate(u) {
@@ -212,6 +219,23 @@ export function serviceAssignedText(ps) {
     + line("Place", ps.school)
     + line("Requested by", ps.requestedBy)
     + "\n\nOpen My Jobs on the Online Job Card Portal for details.";
+}
+
+// A technician's login passcode (new account or reset).
+export function passcodeText(name, passcode, { reset = false } = {}) {
+  return [
+    `🔑 <b>${reset ? "Your new passcode" : "Your technician account is ready"}</b>`,
+    "",
+    `Hello ${html(name)},`,
+    reset
+      ? "Your passcode for the IACS Online Job Card Portal has been reset. Your new passcode is:"
+      : "Your passcode for the IACS Online Job Card Portal is:",
+    "",
+    `<code>${html(passcode)}</code>`,
+    "",
+    "Use it on the Technician Login page. Do not share it with anyone.",
+    ...(reset ? ["Your old passcode no longer works."] : []),
+  ].join("\n");
 }
 
 // Tell the previous technician a job was moved to someone else.

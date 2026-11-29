@@ -93,7 +93,7 @@ if (dialogEl) {
     submitting = true;
     submitBtn.disabled = true;
     retakeBtn.disabled = true;
-    submitBtn.innerHTML = '<span class="spinner-border spinner-sm" aria-hidden="true"></span> Uploading… please wait';
+    submitBtn.innerHTML = '<span class="spinner-border spinner-sm" aria-hidden="true"></span> Uploading and checking the photo… please wait';
     activeInput.form.submit();
   });
 

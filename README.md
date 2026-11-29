@@ -164,3 +164,22 @@ their number after their account exists is linked automatically.
 
 The app reads the bot's messages by polling, so no webhook is needed. Don't set
 a webhook on this bot: polling stops working while one is set.
+
+## Photo checks and compression
+
+Every uploaded photo (job card attachments, technician receipts, store PO /
+invoice photos) is turned the right way up, shrunk to at most 2000 px and saved
+as a JPEG under about 400 KB. PDFs are kept as they are.
+
+Technician receipt photos are also checked before the job is closed
+(`src/image-pipeline.js`, using `sharp` and `tesseract.js`, all on the server):
+
+- too small, too dark, or blank/washed out -> refused with a "take it again" message;
+- the ARN printed on the receipt is read (OCR). If it shows a different ARN, or
+  the ARN can't be read (blurry, cut off), the photo is refused.
+- Preventive service receipts get the photo checks only (they have no printed
+  reference number yet).
+
+These packages need **Node.js 20.9 or newer** (select it in cPanel -> Setup
+Node.js App) and **Run NPM Install** after pulling. Reading a receipt takes a
+few seconds.

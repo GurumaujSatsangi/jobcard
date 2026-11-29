@@ -278,7 +278,22 @@
       <button type="button" class="btn btn-subtle theme-secondary btn-sm mb-4" data-go="techs"><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to technicians</button>
       <form id="techForm" novalidate>
         <h3 class="h5 mb-1" id="techFormTitle"></h3>
-        <p class="text-muted-2 small mb-5" id="techFormSub"></p>
+        <p class="text-muted-2 small mb-4" id="techFormSub"></p>
+
+        <% const botUrl = `https://t.me/${telegramBot}`; %>
+        <div class="tg-steps" id="tgSteps">
+          <h4><i class="bi bi-telegram" aria-hidden="true"></i> Before you add a technician</h4>
+          <p>The technician must do these steps on their own phone first. It takes about one minute.</p>
+          <ol>
+            <li>Install <strong>Telegram</strong> on the phone and sign in with the <strong>same mobile number</strong> you will enter below.</li>
+            <li>Open this link on that phone: <a href="<%= botUrl %>" target="_blank" rel="noopener">@<%= telegramBot %></a> (or search for <strong>@<%= telegramBot %></strong> in Telegram).</li>
+            <li>Tap <strong>Start</strong> at the bottom of the chat.</li>
+            <li>Tap the button <strong>Share my mobile number</strong>, then tap <strong>OK / Share</strong> to allow it.</li>
+            <li>Wait for the bot's reply: <em>"Thank you. Your number … is registered."</em></li>
+            <li>Now fill in the form below and click <strong>Submit</strong>.</li>
+            <li>The technician gets their <strong>6-digit passcode</strong> in the same Telegram chat. From then on, every job assigned to them also arrives there.</li>
+          </ol>
+        </div>
         <div class="flash flash-err" data-form-error role="alert" hidden></div>
         <div class="telegram-block" id="telegramBlock" hidden>
           <div class="flash flash-warn" role="alert">
@@ -334,6 +349,6 @@
 </dialog>
 
 <!-- ============ Memo record book ============ -->
-<%- include("../partials/memo-dialog", { memoApi: "/admin/api/memos", loginUrl: "/admin/login" }) %>
+<%- include("../partials/memo-dialog", { memoApi: "/admin/api/memos", loginUrl: "/admin/login", canReset: true }) %>
 
 <%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js"] }) %>

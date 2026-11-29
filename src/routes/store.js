@@ -12,9 +12,12 @@ import multer from "multer";
 import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { query, withTransaction } from "../db.js";
+import { query, withTransaction, nextItemCode } from "../db.js";
 import { STATUS, STORE_UNITS, sectionLabel, arnFromParam } from "../constants.js";
 import { itemIssuesPdf } from "../item-issues-pdf.js";
+import { itemBarcodePng, keytagSheetPdf } from "../item-keytag.js";
+import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
+import { listMemos, createMemo } from "../memos.js";
 import { verifyStore, startSession, endSession, getStoreUser, requireStore } from "../auth/store-auth.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 
@@ -159,31 +162,73 @@ const itemJson = (r) => ({
 const str = (v, max) => (typeof v === "string" ? v.trim().slice(0, max + 1) : "");
 
 // Register a new item (starts with 0 in stock; stock comes from purchase records).
-router.post("/api/items", asyncRoute(async (req, res) => {
-  const code = str(req.body?.code, 64);
-  const name = str(req.body?.name, 255);
-  const make = str(req.body?.make, 120);
-  const unit = STORE_UNITS.find((u) => u.value === req.body?.unit);
+function readItem(body, { makeRequired }) {
+  const name = str(body?.name, 255);
+  const make = str(body?.make, 120);
+  const unit = STORE_UNITS.find((u) => u.value === body?.unit);
   const errors = {};
-  if (!code) errors.code = "Item code is required.";
-  else if (code.length > 64) errors.code = "Keep the item code under 64 characters.";
   if (!name) errors.name = "Item description is required.";
   else if (name.length > 255) errors.name = "Keep the description under 255 characters.";
   if (!unit) errors.unit = "Choose the unit of measurement.";
-  if (!make) errors.make = "Make / brand name is required.";
+  if (!make && makeRequired) errors.make = "Make / brand name is required.";
   else if (make.length > 120) errors.make = "Keep the make / brand under 120 characters.";
   if (Object.keys(errors).length) throw httpError(400, Object.values(errors)[0], { errors });
-  try {
-    const { insertId } = await query(
+  return { name, make, unit };
+}
+
+// Register a new item. The item code is assigned automatically (next 6-digit number).
+router.post("/api/items", asyncRoute(async (req, res) => {
+  const { name, make, unit } = readItem(req.body, { makeRequired: true });
+  const id = await withTransaction(async (tx) => {
+    const code = await nextItemCode(tx);
+    const { insertId } = await tx.query(
       "INSERT INTO inventory_items (item_code, item_name, make, unit, decimal_allowed) VALUES (?,?,?,?,?)",
       [code, name, make, unit.value, unit.decimal ? 1 : 0],
     );
-    const { rows: [item] } = await query("SELECT * FROM inventory_items WHERE id = ?", [insertId]);
-    res.status(201).json(itemJson(item));
-  } catch (err) {
-    if (err.code === "ER_DUP_ENTRY") throw httpError(409, `Item code ${code} is already in use.`, { errors: { code: `Item code ${code} is already in use.` } });
-    throw err;
-  }
+    return insertId;
+  });
+  const { rows: [item] } = await query("SELECT * FROM inventory_items WHERE id = ?", [id]);
+  res.status(201).json(itemJson(item));
+}));
+
+// Edit an item's description, unit and make (the code never changes).
+router.put("/api/items/:id", asyncRoute(async (req, res) => {
+  const item = await findItem(req.params.id);
+  const { name, make, unit } = readItem(req.body, { makeRequired: false });
+  // An item whose stock has decimals keeps allowing decimal quantities, even
+  // with a whole-number unit (e.g. 3.5 Nos imported from the stock register).
+  const decimal = unit.decimal || toMilli(item.quantity) % 1000 !== 0;
+  await query(
+    "UPDATE inventory_items SET item_name = ?, make = ?, unit = ?, decimal_allowed = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?",
+    [name, make || null, unit.value, decimal ? 1 : 0, item.id],
+  );
+  res.json(itemJson(await findItem(item.id)));
+}));
+
+// ---------- barcode keytags ----------
+
+// One item's keytag as a PNG download.
+router.get("/api/items/:id/keytag.png", asyncRoute(async (req, res) => {
+  const item = await findItem(req.params.id);
+  const png = await itemBarcodePng(item.item_code);
+  res.set({
+    "Content-Type": "image/png",
+    "Content-Disposition": `attachment; filename="keytag-${item.item_code.replace(/[^\w.-]+/g, "-")}.png"`,
+  });
+  res.send(png);
+}));
+
+// Several keytags on A4 sheet(s). POSTed from a form (the id list can be long).
+router.post("/api/keytags.pdf", asyncRoute(async (req, res) => {
+  const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 2000);
+  if (!ids.length) throw httpError(400, "Select at least one item.");
+  const { rows } = await query(
+    `SELECT item_code FROM inventory_items WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY item_code`,
+    ids,
+  );
+  if (!rows.length) throw httpError(404, "None of the selected items exist.");
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="keytags-${rows.length}-items.pdf"` });
+  (await keytagSheetPdf(rows)).pipe(res);
 }));
 
 async function findItem(id) {
@@ -206,8 +251,8 @@ router.get("/api/items/:id", asyncRoute(async (req, res) => {
       remarks: p.remarks,
       addedBy: p.added_by_name,
       addedAt: fmt(p.created_at),
-      poFile: p.po_file ? `/store/api/purchases/${p.id}/po` : null,
-      invoiceFile: p.invoice_file ? `/store/api/purchases/${p.id}/invoice` : null,
+      poFile: p.po_file ? `/store/api/purchases/${p.id}/po` : p.po_url || null,
+      invoiceFile: p.invoice_file ? `/store/api/purchases/${p.id}/invoice` : p.invoice_url || null,
     })),
   });
 }));
@@ -258,6 +303,15 @@ router.post("/api/items/:id/purchases", (req, res, next) => {
       if (remarks.length > 2000) errors.remarks = "Keep the remarks under 2000 characters.";
       if (Object.keys(errors).length) throw httpError(400, Object.values(errors)[0], { errors });
 
+      // Photos of the PO / invoice are shrunk and re-saved as JPEG (PDFs kept as they are).
+      for (const field of ["poFile", "invoiceFile"]) {
+        const f = req.files?.[field]?.[0];
+        if (f && IMAGE_MIME.has(f.mimetype)) {
+          try { req.files[field][0] = await compressImage(f); } catch {
+            throw httpError(400, "That photo could not be read. Please attach it again (JPG, PNG or WEBP).", { errors: { [field]: "Photo could not be read." } });
+          }
+        }
+      }
       const po = req.files?.poFile?.[0];
       const inv = req.files?.invoiceFile?.[0];
       await withTransaction(async (tx) => {
@@ -458,32 +512,11 @@ router.put("/api/issues/:id", asyncRoute(async (req, res) => {
 
 // ---------- memo record book ----------
 
-const memoJson = (m) => ({
-  id: m.id, memoDate: m.memo_date, description: m.description, addedBy: m.added_by_name, addedAt: fmt(m.created_at),
-});
-
-router.get("/api/memos", asyncRoute(async (_req, res) => {
-  const { rows } = await query("SELECT * FROM store_memos ORDER BY memo_date DESC, id DESC");
-  res.json(rows.map(memoJson));
-}));
+// Numbered automatically (WS/2026-27/0001); only the admin can start a new year.
+router.get("/api/memos", asyncRoute(async (_req, res) => res.json(await listMemos())));
 
 router.post("/api/memos", asyncRoute(async (req, res) => {
-  const date = str(req.body?.memoDate, 10);
-  const description = str(req.body?.description, 5000);
-  const errors = {};
-  const valid = /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(`${date}T00:00:00Z`))
-    && new Date(`${date}T00:00:00Z`).toISOString().startsWith(date);
-  if (!date) errors.memoDate = "Memo date is required.";
-  else if (!valid) errors.memoDate = "Enter a valid date.";
-  if (!description) errors.description = "Description is required.";
-  else if (description.length > 5000) errors.description = "Keep the description under 5000 characters.";
-  if (Object.keys(errors).length) throw httpError(400, Object.values(errors)[0], { errors });
-  const { insertId } = await query(
-    "INSERT INTO store_memos (memo_date, description, added_by_store_id, added_by_name) VALUES (?,?,?,?)",
-    [date, description, req.store.id, req.store.name],
-  );
-  const { rows: [memo] } = await query("SELECT * FROM store_memos WHERE id = ?", [insertId]);
-  res.status(201).json(memoJson(memo));
+  res.status(201).json(await createMemo(req.body, { storeId: req.store.id, addedBy: req.store.name }));
 }));
 
 // JSON errors for the store API.

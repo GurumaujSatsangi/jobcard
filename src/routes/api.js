@@ -5,6 +5,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import { query, withTransaction, nextArnNumber } from "../db.js";
+import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import {
   SECTIONS, AC_ITEM_TYPES, OFFICIAL_EMAIL_DOMAIN, STATUS, ROOM_SECTIONS, sectionLabel, itemTypeLabel, normalizeCrewSerial,
   arnFor, arnFromParam,
@@ -299,6 +300,17 @@ router.post("/job-cards", (req, res, next) => {
     if (Object.keys(errors).length) {
       await removeFiles(req.files);
       return res.status(400).json({ error: "Please correct the highlighted fields.", errors });
+    }
+
+    // Photos are shrunk and re-saved as JPEG (PDFs are kept as they are).
+    try {
+      for (const [i, f] of (req.files ?? []).entries()) {
+        if (IMAGE_MIME.has(f.mimetype)) req.files[i] = await compressImage(f);
+      }
+    } catch {
+      await removeFiles(req.files);
+      const msg = "One of the photos could not be read. Please attach it again (JPG, PNG or WEBP).";
+      return res.status(400).json({ error: msg, errors: { attachments: msg } });
     }
 
     try {

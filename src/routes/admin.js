@@ -4,7 +4,7 @@ import express, { Router } from "express";
 import rateLimit from "express-rate-limit";
 import path from "node:path";
 import fs from "node:fs";
-import { query, withTransaction, nextArnNumber } from "../db.js";
+import { query, withTransaction, nextArnNumber, nextPreventiveRef } from "../db.js";
 import {
   SECTIONS, STATUS, PS_STATUS, PREVENTIVE_TYPES, sectionLabel, itemTypeLabel, normalizeCrewSerial, arnFromParam, arnPath,
 } from "../constants.js";
@@ -16,10 +16,12 @@ import { serviceHistoryPdf } from "../service-history-pdf.js";
 import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin } from "../auth/admin-auth.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 import { UPLOAD_DIR } from "./api.js";
+import { listMemos, createMemo, resetMemoYear } from "../memos.js";
 import crypto from "node:crypto";
 import { passcodeLookup, hashPasscode } from "../auth/technician-auth.js";
 import {
   normalizeMobile, findTelegramUser, sendTechnicianAlert, jobAssignedText, jobRemovedText, serviceAssignedText,
+  passcodeText, botUsernameForLinks,
 } from "../telegram.js";
 
 export const EXPORT_DIR = path.resolve("exports");
@@ -83,14 +85,15 @@ router.post("/logout", asyncRoute(async (req, res) => {
 // Everything below needs a signed-in admin.
 router.use(requireAdmin);
 
-router.get("/", (req, res) => {
+router.get("/", asyncRoute(async (req, res) => {
   res.render("admin/dashboard", {
+    telegramBot: await botUsernameForLinks(),
     title: "Admin",
     hideNotice: true,
     acFields: AC_FIELDS,
     preventiveTypes: PREVENTIVE_TYPES,
   });
-});
+}));
 
 // ---------- technicians ----------
 
@@ -206,7 +209,9 @@ router.post("/api/technicians", asyncRoute(async (req, res) => {
       passcodeLookup(code), await hashPasscode(code)],
   );
   const { rows: [row] } = await query("SELECT * FROM technician_accounts WHERE id = ?", [insertId]);
-  res.status(201).json({ technician: techJson(row), passcode: code });
+  // The passcode is also sent to the technician on Telegram.
+  const passcodeSent = await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code));
+  res.status(201).json({ technician: techJson(row), passcode: code, passcodeSent });
 }));
 
 async function findTechnician(id) {
@@ -238,7 +243,8 @@ router.post("/api/technicians/:id/reset-passcode", asyncRoute(async (req, res) =
   await query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ? WHERE id = ?",
     [passcodeLookup(code), await hashPasscode(code), t.id]);
   await revokeAllTechnician(t.id);
-  res.json({ passcode: code });
+  const passcodeSent = await sendTechnicianAlert(t.telegram_user_id, passcodeText(t.name, code, { reset: true }));
+  res.json({ passcode: code, passcodeSent });
 }));
 
 router.post("/api/technicians/:id/reactivate", asyncRoute(async (req, res) => {
@@ -272,29 +278,14 @@ const revokeAllTechnician = (id) =>
 
 // ---------- memo record book (shared with the store) ----------
 
-router.get("/api/memos", asyncRoute(async (_req, res) => {
-  const { rows } = await query("SELECT * FROM store_memos ORDER BY memo_date DESC, id DESC");
-  res.json(rows.map((m) => ({ id: m.id, memoDate: m.memo_date, description: m.description, addedBy: m.added_by_name, addedAt: fmt(m.created_at) })));
-}));
+router.get("/api/memos", asyncRoute(async (_req, res) => res.json(await listMemos())));
 
 router.post("/api/memos", asyncRoute(async (req, res) => {
-  const date = text(req.body?.memoDate, 11);
-  const description = text(req.body?.description, 5001);
-  const errors = {};
-  const valid = /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(`${date}T00:00:00Z`))
-    && new Date(`${date}T00:00:00Z`).toISOString().startsWith(date);
-  if (!date) errors.memoDate = "Memo date is required.";
-  else if (!valid) errors.memoDate = "Enter a valid date.";
-  if (!description) errors.description = "Description is required.";
-  else if (description.length > 5000) errors.description = "Keep the description under 5000 characters.";
-  if (Object.keys(errors).length) throw Object.assign(httpError(400, Object.values(errors)[0]), { errors });
-  const { insertId } = await query(
-    "INSERT INTO store_memos (memo_date, description, added_by_store_id, added_by_name) VALUES (?,?,NULL,?)",
-    [date, description, `${req.admin.name} (Admin)`],
-  );
-  const { rows: [m] } = await query("SELECT * FROM store_memos WHERE id = ?", [insertId]);
-  res.status(201).json({ id: m.id, memoDate: m.memo_date, description: m.description, addedBy: m.added_by_name, addedAt: fmt(m.created_at) });
+  res.status(201).json(await createMemo(req.body, { addedBy: `${req.admin.name} (Admin)` }));
 }));
+
+// Admin only: start the next memo year (e.g. 2026-27 -> 2027-28); numbers restart at 0001.
+router.post("/api/memos/reset", asyncRoute(async (_req, res) => res.json(await resetMemoYear())));
 
 // ---------- job cards ----------
 
@@ -488,7 +479,7 @@ router.get("/files/attachment/:id", asyncRoute(async (req, res) => {
 router.get("/files/preventive/:ref", asyncRoute(async (req, res) => {
   const { rows: [ps] } = await query(
     "SELECT receipt_stored_name, receipt_mime_type, receipt_original_name FROM preventive_services WHERE ref = ?",
-    [String(req.params.ref).toUpperCase()],
+    [arnFromParam(req.params.ref)],
   );
   if (!ps?.receipt_stored_name) throw httpError(404, "File not found.");
   sendStored(res, ps.receipt_stored_name, ps.receipt_mime_type, ps.receipt_original_name);
@@ -695,6 +686,8 @@ router.delete("/api/ac-units/:sr", asyncRoute(async (req, res) => {
 
 // ---------- preventive services ----------
 
+const psStatusLabel = (s) => (s === PS_STATUS.CLOSED ? "Completed" : "Technician Assigned");
+
 router.get("/api/technicians", asyncRoute(async (req, res) => {
   const section = text(req.query.section, 32);
   if (!SECTIONS.some((s) => s.value === section)) throw httpError(400, "Unknown section.");
@@ -709,7 +702,8 @@ router.get("/api/preventive/acs", asyncRoute(async (req, res) => {
   const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM ac_units a ${amcSql}`, args);
   const { rows } = await query(
     `SELECT a.sr_no, a.crew_serial_number, a.brand, a.capacity_tr, a.room_number, a.in_charge, a.school,
-            a.amc_end_date, GROUP_CONCAT(ps.service_type ORDER BY ps.service_type) AS done
+            a.amc_end_date, GROUP_CONCAT(DISTINCT ps.service_type ORDER BY ps.service_type) AS done,
+            GROUP_CONCAT(DISTINCT IF(ps.status = '${PS_STATUS.CLOSED}', ps.service_type, NULL) ORDER BY ps.service_type) AS completed
        FROM ac_units a LEFT JOIN preventive_services ps ON ps.crew_serial_number = a.crew_serial_number
        ${amcSql}
       GROUP BY a.crew_serial_number
@@ -725,6 +719,7 @@ router.get("/api/preventive/acs", asyncRoute(async (req, res) => {
     school: r.school,
     amcEnd: fmtDay(r.amc_end_date),
     done: r.done ? String(r.done).split(",").map(Number) : [],
+    completed: r.completed ? String(r.completed).split(",").map(Number) : [],
   })), Number(n), page));
 }));
 
@@ -754,8 +749,7 @@ router.post("/api/preventive/services", asyncRoute(async (req, res) => {
     if (done) {
       throw Object.assign(httpError(409, `Preventive Service ${serviceType} has already been raised for this AC.`), { errors: { serviceType: "Already raised for this AC." } });
     }
-    const year = new Date().getFullYear();
-    const newRef = `PS${year}${String(await nextArnNumber(tx, year, "PS")).padStart(6, "0")}`;
+    const newRef = await nextPreventiveRef(tx);
     await tx.query(
       `INSERT INTO preventive_services
          (ref, crew_serial_number, service_type, status, requested_by_admin_id, requester_name, requester_email,
@@ -791,19 +785,20 @@ router.get("/api/preventive/services", asyncRoute(async (req, res) => {
     crewSerialNumber: r.crew_serial_number,
     place: [r.room_number, r.school].filter(Boolean).join(", "),
     serviceType: `Preventive Service ${r.service_type}`,
-    status: r.status,
+    status: psStatusLabel(r.status),
+    completed: r.status === PS_STATUS.CLOSED,
     technician: r.technician_name,
     requestedBy: r.requester_name,
     requestedOn: fmt(r.created_at),
     closedOn: fmt(r.closed_at),
-    receiptUrl: r.receipt_stored_name ? `/admin/files/preventive/${r.ref}` : null,
+    receiptUrl: r.receipt_stored_name ? `/admin/files/preventive/${arnPath(r.ref)}` : r.receipt_url || null,
   })), Number(n), page));
 }));
 
-// --- yearly reset (download + empty) ---
+// --- reset (download as CSV + empty the table) ---
 //
-// Allowed during April (India time), once per financial year. Set
-// PS_RESET_ALWAYS_ENABLED=true only to test the reset outside April.
+// Available any time there is something to reset; the admin confirms by
+// typing RESET. A copy of the CSV is also kept in exports/ on the server.
 
 function resetWindow(now = new Date()) {
   const ist = new Date(now.getTime() + 5.5 * 3600 * 1000); // shift so UTC getters read India time
@@ -818,16 +813,10 @@ async function resetStatus() {
   const { rows: [last] } = await query(
     "SELECT reset_at, admin_name, rows_removed FROM preventive_service_resets ORDER BY reset_at DESC LIMIT 1",
   );
-  const doneThisYear = Boolean(last && new Date(last.reset_at) >= w.fyStartUtc);
-  const override = process.env.PS_RESET_ALWAYS_ENABLED === "true";
   const { rows: [counts] } = await query(
     "SELECT COUNT(*) AS total, SUM(status <> ?) AS open FROM preventive_services", [PS_STATUS.CLOSED],
   );
-  let reason = null;
-  if (!override) {
-    if (!w.inApril) reason = "The reset opens on 1 April each year.";
-    else if (doneThisYear) reason = `Already reset for ${w.fyLabel}.`;
-  }
+  const reason = Number(counts.total) ? null : "There are no preventive service applications to reset.";
   return {
     enabled: !reason,
     reason,
@@ -844,11 +833,12 @@ router.get("/api/preventive/reset-status", asyncRoute(async (_req, res) => {
 
 const CSV_COLUMNS = [
   ["Reference", "ref"], ["CREW SR No.", "crew_serial_number"], ["Room No.", "room_number"], ["School", "school"],
-  ["In-charge", "in_charge"], ["Service type", "service_type_label"], ["Status", "status"],
+  ["In-charge", "in_charge"], ["Service type", "service_type_label"], ["Status", "status_label"],
   ["Technician", "technician_name"], ["Technician phone", "technician_phone"],
   ["Requested by", "requester_name"], ["Requester email", "requester_email"], ["Requester extension", "requester_contact"],
   ["Requester department", "requester_department"], ["Requested on (IST)", "created_at_ist"],
-  ["Closed on (IST)", "closed_at_ist"], ["Receipt file", "receipt_stored_name"],
+  ["Assigned on (IST)", "assigned_at_ist"], ["Completed on (IST)", "closed_at_ist"],
+  ["Receipt file", "receipt_stored_name"], ["Receipt link", "receipt_url"],
 ];
 function csvCell(v) {
   let s = v === null || v === undefined ? "" : String(v);
@@ -872,7 +862,10 @@ router.post("/api/preventive/reset", asyncRoute(async (req, res) => {
     );
     const lines = [CSV_COLUMNS.map(([h]) => csvCell(h)).join(",")];
     for (const r of rows) {
-      const row = { ...r, service_type_label: `Preventive Service ${r.service_type}`, created_at_ist: fmt(r.created_at), closed_at_ist: fmt(r.closed_at) };
+      const row = {
+        ...r, service_type_label: `Preventive Service ${r.service_type}`, status_label: psStatusLabel(r.status),
+        created_at_ist: fmt(r.created_at), assigned_at_ist: fmt(r.assigned_at), closed_at_ist: fmt(r.closed_at),
+      };
       lines.push(CSV_COLUMNS.map(([, k]) => csvCell(row[k])).join(","));
     }
     const body = `﻿${lines.join("\r\n")}\r\n`; // BOM so Excel reads UTF-8

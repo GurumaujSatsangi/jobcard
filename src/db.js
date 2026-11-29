@@ -64,6 +64,38 @@ export async function nextArnNumber(tx, year, prefix = "JC") {
   return Number(rows[0].n);
 }
 
+// Store item codes are 6-digit numbers (240001 ...). New items get the next
+// number after the highest numeric code already in use (and never below the
+// last code of the paper stock register, 241086).
+export const LAST_REGISTER_ITEM_CODE = 241086;
+export async function nextItemCode(tx) {
+  const { rows: [{ maxCode }] } = await tx.query(
+    "SELECT COALESCE(MAX(CAST(item_code AS UNSIGNED)), 0) AS maxCode FROM inventory_items WHERE item_code REGEXP '^[0-9]+$'",
+  );
+  const floor = Math.max(LAST_REGISTER_ITEM_CODE, Number(maxCode));
+  await tx.query(
+    `INSERT INTO arn_counters (prefix, year, last_value) VALUES ('ITEM', 0, ?)
+     ON DUPLICATE KEY UPDATE last_value = GREATEST(last_value, VALUES(last_value))`,
+    [floor],
+  );
+  return String(await nextArnNumber(tx, 0, "ITEM"));
+}
+
+// Preventive service references: WS/AC/P/<5 digits>, continuing after the
+// highest number already used (the old form went up to WS/AC/P/04440).
+export async function nextPreventiveRef(tx) {
+  const { rows: [{ maxNo }] } = await tx.query(
+    `SELECT COALESCE(MAX(CAST(SUBSTRING(ref, 9) AS UNSIGNED)), 0) AS maxNo
+       FROM preventive_services WHERE ref REGEXP '^WS/AC/P/[0-9]+$'`,
+  );
+  await tx.query(
+    `INSERT INTO arn_counters (prefix, year, last_value) VALUES ('PSAC', 0, ?)
+     ON DUPLICATE KEY UPDATE last_value = GREATEST(last_value, VALUES(last_value))`,
+    [Number(maxNo)],
+  );
+  return `WS/AC/P/${String(await nextArnNumber(tx, 0, "PSAC")).padStart(5, "0")}`;
+}
+
 const TABLE_OPTS = "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
 
 // Creates the tables this app needs. Safe to run on every start.
@@ -243,18 +275,19 @@ const SCHEMA = [
      requester_email      VARCHAR(255) NOT NULL,
      requester_contact    VARCHAR(32)  NOT NULL,
      requester_department VARCHAR(255) NOT NULL,
-     technician_id        INT UNSIGNED NOT NULL,
+     technician_id        INT UNSIGNED NULL,
      technician_name      VARCHAR(255) NOT NULL,
-     technician_phone     VARCHAR(32)  NOT NULL,
+     technician_phone     VARCHAR(32)  NOT NULL DEFAULT '',
      assigned_at          DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
      closed_at            DATETIME(3),
      receipt_original_name VARCHAR(255),
      receipt_stored_name   VARCHAR(255),
      receipt_mime_type     VARCHAR(100),
      receipt_size_bytes    INT UNSIGNED,
+     receipt_url           VARCHAR(500),
      created_at           DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
      UNIQUE KEY preventive_services_ref_uq (ref),
-     UNIQUE KEY preventive_services_ac_type_uq (crew_serial_number, service_type),
+     KEY preventive_services_ac_type_idx (crew_serial_number, service_type),
      KEY preventive_services_tech_idx (technician_id, status),
      CONSTRAINT preventive_services_ac_fk FOREIGN KEY (crew_serial_number) REFERENCES ac_units (crew_serial_number),
      CONSTRAINT preventive_services_tech_fk FOREIGN KEY (technician_id) REFERENCES technician_accounts (id),
@@ -388,6 +421,12 @@ const SCHEMA = [
      updated_at        DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
    ) ${TABLE_OPTS}`,
 
+  // Small app-wide settings (e.g. the current memo year).
+  `CREATE TABLE IF NOT EXISTS app_settings (
+     name   VARCHAR(64)  NOT NULL PRIMARY KEY,
+     value  VARCHAR(255) NOT NULL
+   ) ${TABLE_OPTS}`,
+
   // Store memo record book: a date and a description per memo.
   `CREATE TABLE IF NOT EXISTS store_memos (
      id                INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -451,6 +490,48 @@ export async function initDb() {
   // Job cards keep the AMC name of the technician as it was when assigned.
   if (!(await columnExists("job_cards", "technician_amc_name"))) {
     await query("ALTER TABLE job_cards ADD COLUMN technician_amc_name VARCHAR(120) NULL AFTER technician_phone");
+  }
+
+  // Purchase records imported from the old record book link to their PO /
+  // invoice on Google Drive instead of an uploaded file.
+  if (!(await columnExists("inventory_purchases", "po_url"))) {
+    await query(
+      `ALTER TABLE inventory_purchases
+         ADD COLUMN po_url VARCHAR(500) NULL AFTER po_file_mime,
+         ADD COLUMN invoice_url VARCHAR(500) NULL AFTER invoice_file_mime`,
+    );
+  }
+
+  // Preventive services imported from the old form: the technician is free
+  // text (no portal account), the signed receipt is a Google Drive link, and
+  // the old data has a few repeats of the same AC + service number. New
+  // services are still checked for repeats when they are raised.
+  if (!(await columnExists("preventive_services", "receipt_url"))) {
+    await query(
+      `ALTER TABLE preventive_services
+         MODIFY technician_id INT UNSIGNED NULL,
+         MODIFY technician_phone VARCHAR(32) NOT NULL DEFAULT '',
+         ADD COLUMN receipt_url VARCHAR(500) NULL AFTER receipt_size_bytes,
+         ADD KEY preventive_services_ac_type_idx (crew_serial_number, service_type)`,
+    );
+    await query("ALTER TABLE preventive_services DROP INDEX preventive_services_ac_type_uq");
+  }
+
+  // Memos got numbers (WS/2026-27/0001) after the table was first created.
+  // Older memos are numbered in the order they were saved, in the memo year
+  // of their memo date.
+  if (!(await columnExists("store_memos", "memo_no"))) {
+    await query("ALTER TABLE store_memos ADD COLUMN memo_no VARCHAR(32) NULL AFTER id, ADD UNIQUE KEY store_memos_no_uq (memo_no)");
+    const { rows: old } = await query("SELECT id, memo_date FROM store_memos ORDER BY created_at, id");
+    for (const m of old) {
+      const [y, mo] = m.memo_date.split("-").map(Number);
+      const start = mo >= 4 ? y : y - 1;
+      await withTransaction(async (tx) => {
+        const n = await nextArnNumber(tx, start, "MEMO");
+        await tx.query("UPDATE store_memos SET memo_no = ? WHERE id = ?",
+          [`WS/${start}-${String((start + 1) % 100).padStart(2, "0")}/${String(n).padStart(4, "0")}`, m.id]);
+      });
+    }
   }
 
   // inventory_items got a make/brand column after it was first created.

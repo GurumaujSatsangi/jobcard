@@ -103,9 +103,15 @@ async function loadTechs() {
   }
 }
 
-const passcodeNote = (name, code, what) => flash("ok",
+// sent: "sent" | "failed" | "not_linked" (whether the bot delivered the passcode on Telegram)
+const passcodeNote = (name, code, what, sent) => flash("ok",
   `${esc(what)} Passcode for <strong>${esc(name)}</strong>: <span class="passcode">${esc(code)}</span>
-   <div class="small">Give this to the technician now; it is stored only as a hash and can't be shown again.</div>`);
+   <div class="small">${sent === "sent"
+    ? "It has also been sent to the technician on Telegram."
+    : sent === "failed"
+      ? "<strong>It could not be sent on Telegram</strong> (they may have blocked the bot). Give it to the technician yourself."
+      : "This technician hasn't linked Telegram, so give the passcode to them yourself."}
+   It is stored only as a hash and can't be shown again.</div>`);
 
 $("techRows").addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
@@ -116,9 +122,9 @@ $("techRows").addEventListener("click", async (e) => {
   if (btn.dataset.edit) return openForm(t);
   try {
     if (btn.dataset.reset) {
-      if (!confirm(`Give ${t.name} a new passcode? Their old passcode stops working and they are signed out.`)) return;
-      const { passcode } = await api(`/admin/api/technicians/${id}/reset-passcode`, { method: "POST" });
-      $("techNote").innerHTML = passcodeNote(t.name, passcode, "New passcode created.");
+      if (!confirm(`Give ${t.name} a new passcode? Their old passcode stops working, they are signed out, and the new passcode is sent to them on Telegram.`)) return;
+      const { passcode, passcodeSent } = await api(`/admin/api/technicians/${id}/reset-passcode`, { method: "POST" });
+      $("techNote").innerHTML = passcodeNote(t.name, passcode, "New passcode created.", passcodeSent);
     } else if (btn.dataset.delete) {
       if (!confirm(`Delete ${t.name}? If they have job history the account is deactivated instead.`)) return;
       const r = await api(`/admin/api/technicians/${id}`, { method: "DELETE" });
@@ -245,7 +251,7 @@ form.addEventListener("submit", async (e) => {
     stopCountdown();
     $("techNote").innerHTML = editing
       ? flash("ok", `${esc(r.technician.name)} updated.`)
-      : passcodeNote(r.technician.name, r.passcode, "Technician account created.");
+      : passcodeNote(r.technician.name, r.passcode, "Technician account created.", r.passcodeSent);
     show("techs");
     await loadTechs();
   } catch (err) {

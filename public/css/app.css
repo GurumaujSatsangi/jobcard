@@ -361,6 +361,8 @@
   .chips { display: inline-flex; gap: .25rem; }
   .chip-ps { display: inline-block; min-width: 2.2rem; text-align: center; padding: .1rem .35rem; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--line); color: var(--text-muted); }
   .chip-ps.is-done { background: light-dark(#e6f4ea, #15301f); border-color: light-dark(#b7dfc3, #24543a); color: light-dark(#146c2e, #8fe0ac); }
+  .chip-ps.is-open { background: light-dark(#fff3cd, #3a2f0b); border-color: light-dark(#f1d68a, #6b5516); color: light-dark(#7a5300, #ffd56b); }
+  .pill-open { background: light-dark(#fff3cd, #3a2f0b); color: light-dark(#7a5300, #ffd56b); }
 
   /* ---------- Store: issue items ---------- */
   .action-card.is-soon { opacity: .7; }
@@ -410,10 +412,10 @@
 @layer custom {
   @media (max-width: 575.98px) {
     .inv-table thead { display: none; }
-    .inv-table tbody tr { display: grid; grid-template-columns: 1fr auto; gap: .35rem .75rem; padding: .85rem .25rem; border-bottom: 1px solid var(--line); }
+    .inv-table tbody tr { display: grid; grid-template-columns: auto 1fr auto; gap: .35rem .75rem; padding: .85rem .25rem; border-bottom: 1px solid var(--line); }
     .inv-table tbody td { border: 0; padding: 0; }
-    .inv-table tbody td:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
-    .inv-table tbody td:nth-child(4) { grid-column: 1 / -1; text-align: left !important; }
+    .inv-table tbody td:nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
+    .inv-table tbody td:nth-child(5) { grid-column: 1 / -1; text-align: left !important; }
     .inv-table .row-actions { flex-wrap: wrap; white-space: normal; }
   }
 }
@@ -476,4 +478,25 @@
     background: var(--surface); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow);
   }
   .chart-tip .chart-swatch { margin-right: .4rem; vertical-align: -1px; }
+}
+
+/* Store: keytag selection */
+@layer custom {
+  .keytag-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .55rem .75rem; margin-bottom: .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-alt); }
+  .inv-check { width: 2.25rem; }
+  .inv-table tbody tr.is-selected { background: var(--accent-tint); }
+}
+
+/* Memo record book: current year + next number (admin also gets the reset button) */
+@layer custom {
+  .memo-year-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .55rem .75rem; margin-bottom: .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-alt); font-size: 14px; }
+}
+
+/* Admin: steps for linking a technician's Telegram */
+@layer custom {
+  .tg-steps { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: var(--radius); background: var(--surface-alt); padding: .9rem 1rem .6rem; margin-bottom: 1.5rem; font-size: 14px; }
+  .tg-steps h4 { font-size: 15px; font-weight: 600; margin: 0 0 .35rem; display: flex; gap: .4rem; align-items: center; }
+  .tg-steps h4 .bi { color: #229ed9; }
+  .tg-steps p { margin: 0 0 .5rem; color: var(--text-muted); }
+  .tg-steps ol { margin: 0; padding-left: 1.3rem; display: grid; gap: .3rem; }
 }
