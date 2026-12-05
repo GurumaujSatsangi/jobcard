@@ -17,6 +17,7 @@ import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin } from ".
 import { sameOriginOnly } from "../auth/session-auth.js";
 import { UPLOAD_DIR } from "./api.js";
 import { listMemos, createMemo, resetMemoYear } from "../memos.js";
+import { notifyAssigned } from "../mailer.js";
 import crypto from "node:crypto";
 import { passcodeLookup, hashPasscode } from "../auth/technician-auth.js";
 import {
@@ -406,7 +407,7 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
   const { result, jc, tech, previous } = await withTransaction(async (tx) => {
     const { rows: [jc] } = await tx.query(
       `SELECT jc.id, jc.arn, jc.section, jc.status, jc.technician_id, jc.first_name, jc.last_name, jc.contact_number,
-              jc.department, jc.crew_serial_number, jc.description, jc.lab_in_charge,
+              jc.email, jc.department, jc.crew_serial_number, jc.description, jc.lab_in_charge,
               COALESCE(a.room_number, jc.room_number) AS room_number
          FROM job_cards jc LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
         WHERE jc.arn = ? FOR UPDATE`,
@@ -415,7 +416,7 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     if (!jc) throw httpError(404, "Job card not found.");
     if (jc.status === STATUS.CLOSED) throw httpError(409, "This job card is already closed.");
     const { rows: [tech] } = await tx.query(
-      "SELECT id, name, phone, amc_name, section, telegram_user_id FROM technician_accounts WHERE id = ? AND active = 1",
+      "SELECT id, name, phone, mobile, amc_name, section, telegram_user_id FROM technician_accounts WHERE id = ? AND active = 1",
       [technicianId],
     );
     if (!tech) throw httpError(400, "That technician is not available.");
@@ -451,6 +452,11 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     description: jc.description,
   }, { reassigned: Boolean(jc.technician_id) && !sameTech }));
   if (previous?.telegram_user_id) await sendTechnicianAlert(previous.telegram_user_id, jobRemovedText(jc.arn));
+  // Email the indentor who the technician is.
+  notifyAssigned(
+    { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name, section: jc.section, description: jc.description },
+    { name: tech.name, mobile: tech.mobile, phone: tech.phone, amcName: tech.amc_name },
+  );
   res.json({ ...result, telegramAlert });
 }));
 

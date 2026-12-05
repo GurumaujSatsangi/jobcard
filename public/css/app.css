@@ -241,6 +241,7 @@
   }
   .pill-done { background: light-dark(#e6f4ea, #15301f); color: light-dark(#146c2e, #7ad19a); }
   .pill-amc { background: light-dark(#fff3cd, #3a2f0b); color: light-dark(#7a5300, #ffd56b); vertical-align: middle; }
+  .pill-iacs { background: var(--accent-tint); color: var(--accent); vertical-align: middle; }
   .pill-muted { background: var(--surface-alt); color: var(--text-muted); }
 
   .job-stepper {

@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import { query, withTransaction, nextArnNumber } from "../db.js";
 import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
+import { notifySubmitted } from "../mailer.js";
 import {
   SECTIONS, AC_ITEM_TYPES, OFFICIAL_EMAIL_DOMAIN, STATUS, ROOM_SECTIONS, sectionLabel, itemTypeLabel, normalizeCrewSerial,
   arnFor, arnFromParam,
@@ -178,7 +179,7 @@ router.get("/job-cards/:arn", async (req, res, next) => {
   try {
     const arn = arnFromParam(req.params.arn);
     const { rows } = await query(
-      `SELECT jc.*, ta.name AS ta_name, ta.phone AS ta_phone, IF(ta.id IS NULL, jc.technician_amc_name, ta.amc_name) AS ta_amc
+      `SELECT jc.*, ta.name AS ta_name, ta.phone AS ta_phone, ta.mobile AS ta_mobile, IF(ta.id IS NULL, jc.technician_amc_name, ta.amc_name) AS ta_amc
          FROM job_cards jc LEFT JOIN technician_accounts ta ON ta.id = jc.technician_id
         WHERE jc.arn = ?`,
       [arn],
@@ -198,7 +199,7 @@ router.get("/job-cards/:arn", async (req, res, next) => {
         title: "Technician Assigned",
         at: ts(jc.assigned_at),
         details: jc.assigned_at
-          ? { technician: jc.ta_name ?? jc.technician_name, phone: jc.ta_phone ?? jc.technician_phone, amcName: jc.ta_amc || null }
+          ? { technician: jc.ta_name ?? jc.technician_name, mobile: jc.ta_mobile || null, phone: jc.ta_phone ?? jc.technician_phone, amcName: jc.ta_amc || null }
           : null,
       },
       {
@@ -356,6 +357,8 @@ router.post("/job-cards", (req, res, next) => {
         }
         return newArn;
       });
+      // Confirmation email to the indentor (in the background; never blocks the reply).
+      notifySubmitted({ ...data, arn });
       res.status(201).json({ arn });
     } catch (err) {
       await removeFiles(req.files);

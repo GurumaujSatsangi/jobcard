@@ -49,9 +49,12 @@ import { openQrScanner } from "/js/qr-scan.js";
     if (!d) return "";
     if (step.key === "assigned") {
       return `<div class="step-details">
-        <div><span class="label">Technician:</span> ${esc(d.technician) || "—"}${d.amcName ? ' <span class="pill pill-amc">AMC Staff</span>' : ""}</div>
+        <div><span class="label">Technician:</span> ${esc(d.technician) || "—"}
+          ${d.amcName ? '<span class="pill pill-amc">AMC Staff</span>' : '<span class="pill pill-iacs">IACS Staff</span>'}</div>
         ${d.amcName ? `<div><span class="label">AMC:</span> ${esc(d.amcName)}</div>` : ""}
-        <div><span class="label">Contact:</span> ${d.phone ? `Ext. ${esc(d.phone)}` : "—"}</div>
+        <div><span class="label">Contact:</span> ${d.mobile
+          ? `<a href="tel:+91${esc(d.mobile)}">${esc(d.mobile)}</a>`
+          : d.phone ? `Ext. ${esc(d.phone)}` : "—"}</div>
       </div>`;
     }
     if (step.key === "material") {
@@ -199,6 +202,19 @@ import { openQrScanner } from "/js/qr-scan.js";
     emailResultsHtml = "";
     setMode("arn");
   });
+
+  // Links in emails: /?arn=WS-AC-0000001 opens the status window for that ARN.
+  const linkedArn = new URLSearchParams(location.search).get("arn");
+  if (linkedArn && statusForm && /^[A-Za-z0-9/-]{4,32}$/.test(linkedArn)) {
+    history.replaceState(null, "", location.pathname); // don't reopen on refresh
+    const statusDialogEl = $("#statusDialog");
+    statusDialogEl.addEventListener("shown.bs.dialog", function fill() {
+      statusDialogEl.removeEventListener("shown.bs.dialog", fill);
+      arnInput.value = linkedArn.toUpperCase().replace(/-/g, "/");
+      statusForm.requestSubmit();
+    });
+    Dialog.getOrCreateInstance(statusDialogEl).show();
+  }
 
   /* ---------- New job card ---------- */
   const form = $("#jobCardForm");

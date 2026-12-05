@@ -183,3 +183,54 @@ Technician receipt photos are also checked before the job is closed
 These packages need **Node.js 20.9 or newer** (select it in cPanel -> Setup
 Node.js App) and **Run NPM Install** after pulling. Reading a receipt takes a
 few seconds.
+
+## Email notifications (Outlook / Microsoft 365)
+
+Indentors get an email when they submit a job card and when a technician is
+assigned (name, IACS / AMC Staff, contact), with a "Check application status"
+button. Emails are sent from one Outlook mailbox (`src/mailer.js`), in the
+background: a mail problem never blocks a submission; it is only logged. Until
+email is set up in `.env`, no emails are sent.
+
+### Option A: SMTP (mailbox login and password)
+
+1. Put these in `.env` and restart the app:
+   ```
+   MAIL_FROM=onlinejobcard@iacs.res.in
+   SMTP_USER=onlinejobcard@iacs.res.in
+   SMTP_PASS=<the mailbox password>
+   APP_URL=https://<portal address>
+   ```
+   (SMTP_HOST defaults to smtp.office365.com and SMTP_PORT to 587.)
+2. Test it: `node scripts/test-email.js you@iacs.res.in`.
+3. If it says Microsoft refused the password login ("basic authentication is
+   disabled" / 5.7.139), Microsoft 365 has switched off password logins for
+   SMTP on this mailbox or organisation. The IT admin can turn on
+   "Authenticated SMTP" for the mailbox if the organisation still allows it;
+   otherwise use option B. If the account uses MFA, use an app password.
+
+### Option B: Microsoft Graph (recommended by Microsoft; no mailbox password)
+
+1. Ask the IACS Microsoft 365 admin (IT) to do steps 2-6 in the Microsoft Entra
+   admin centre (https://entra.microsoft.com) with an admin account.
+2. App registrations -> New registration. Name: "IACS Job Card Portal".
+   Supported account types: this organisation only. No redirect URI. Register.
+3. Copy the **Application (client) ID** and **Directory (tenant) ID** shown.
+4. Certificates & secrets -> New client secret (e.g. 24 months) -> copy the
+   **Value** straight away (it is shown only once).
+5. API permissions -> Add a permission -> Microsoft Graph -> Application
+   permissions -> **Mail.Send** -> Add, then **Grant admin consent**.
+6. Recommended: limit the app to the one sending mailbox only (Exchange Online
+   PowerShell: an Application Access Policy, or RBAC for Applications).
+7. Put the values in `.env` (leave SMTP_USER / SMTP_PASS empty) and restart:
+   ```
+   MS_TENANT_ID=<Directory (tenant) ID>
+   MS_CLIENT_ID=<Application (client) ID>
+   MS_CLIENT_SECRET=<client secret value>
+   MAIL_FROM=onlinejobcard@iacs.res.in
+   APP_URL=https://<portal address>
+   ```
+8. Test it: `node scripts/test-email.js you@iacs.res.in`. The secret expires on
+   the date chosen in step 4; make a new one before then.
+
+If both are filled in, SMTP is used.
