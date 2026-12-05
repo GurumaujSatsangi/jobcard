@@ -96,11 +96,25 @@
 
   /* ---------- Header ---------- */
   .site-header { background: var(--iacs-navy); color: #fff; }
-  .site-header .bar { display: flex; align-items: center; gap: 1rem; min-height: 56px; }
-  .brand { display: flex; align-items: center; gap: .6rem; color: #fff; text-decoration: none; margin-right: auto; min-width: 0; }
-  .brand img { width: 34px; height: 34px; border-radius: 50%; background: #fff; padding: 1px; flex-shrink: 0; }
-  .brand-name { font-size: 17px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .brand-name small { font-weight: 400; opacity: .75; font-size: 14px; }
+  .site-header .bar { display: flex; align-items: center; gap: 1rem; min-height: 78px; }
+  /* Brand: full IACS logo (white text) | divider | 150 years badge */
+  .brand { display: flex; align-items: center; gap: .9rem; color: #fff; text-decoration: none; margin-right: auto; min-width: 0; padding-block: .55rem; }
+  .brand img { display: block; flex-shrink: 0; }
+  .brand-logo { height: 46px; width: auto; max-width: 100%; }
+  .brand-seal { display: none !important; width: 40px; height: 40px; }
+  .brand-divider { width: 1px; height: 38px; background: rgb(255 255 255 / .35); flex-shrink: 0; }
+  .brand-150 { width: 58px; height: 58px; border-radius: 50%; }
+  @media (max-width: 767.98px) {
+    .brand { gap: .65rem; }
+    .brand-logo { height: 34px; }
+    .brand-divider { height: 30px; }
+    .brand-150 { width: 46px; height: 46px; }
+  }
+  /* Very narrow phones: the seal instead of the full logo, so the menu still fits. */
+  @media (max-width: 479.98px) {
+    .brand-logo { display: none !important; }
+    .brand-seal { display: block !important; }
+  }
   .header-links { display: flex; align-items: center; gap: .25rem; }
   .header-link {
     display: inline-flex; align-items: center; gap: .35rem;
@@ -193,6 +207,7 @@
 
   .choice-list { display: grid; gap: .5rem; }
   @media (min-width: 576px) { .choice-list.two-col { grid-template-columns: 1fr 1fr; } }
+  @media (min-width: 576px) { .choice-list.three-col { grid-template-columns: repeat(3, 1fr); } }
   .choice {
     display: flex; align-items: center; gap: .6rem;
     padding: .65rem .8rem;
@@ -223,7 +238,9 @@
   .invalid-feedback.d-block { display: block; }
 
   .result-box { text-align: center; padding: 1.5rem 0 .5rem; }
-  .result-box .bi { font-size: 2.5rem; color: #198754; }
+  .result-box > .bi { font-size: 2.5rem; color: #198754; }
+  .result-box .success-text { text-align: left; max-width: 34rem; margin: 0 auto; font-size: 14px; line-height: 1.6; }
+  .result-box .success-text p { margin: 0 0 .85rem; }
   .arn-chip {
     display: inline-flex; align-items: center; gap: .5rem;
     padding: .4rem .5rem .4rem .9rem;
@@ -347,6 +364,18 @@
   .pager { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; padding-top: 1rem; }
   .form-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding-top: 1.25rem; border-top: 1px solid var(--line); }
   .assign-box { padding: 1.25rem; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface-alt); }
+  .assign-box fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  /* Assign technicians: parents, with their children indented below. */
+  .tech-checks { display: grid; gap: .4rem; }
+  .tech-check { padding: .5rem .75rem; }
+  .step-tech + .step-tech { margin-top: .45rem; padding-top: .45rem; border-top: 1px dashed var(--line); }
+  .tech-table tr.is-child td:first-child { padding-left: 2rem; }
+  .tech-table .tree-mark { color: var(--muted, #6c757d); margin-right: .35rem; }
+  .tech-check.is-child { margin-left: 1.75rem; position: relative; }
+  .tech-check.is-child::before {
+    content: ""; position: absolute; left: -1.1rem; top: -.5rem; width: .8rem; height: calc(50% + .5rem);
+    border-left: 1.5px solid var(--line); border-bottom: 1.5px solid var(--line); border-bottom-left-radius: 4px;
+  }
   .choice.is-disabled { opacity: .55; cursor: not-allowed; }
   .row-actions { display: inline-flex; gap: .35rem; white-space: nowrap; }
   .pill-err { background: light-dark(#fdecea, #3a1a1a); color: light-dark(#a12622, #ffb4ae); }
@@ -501,3 +530,120 @@
   .tg-steps p { margin: 0 0 .5rem; color: var(--text-muted); }
   .tg-steps ol { margin: 0; padding-left: 1.3rem; display: grid; gap: .3rem; }
 }
+
+/* ---------- Home page ---------- */
+@layer custom {
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+
+  .hero {
+    background:
+      radial-gradient(1200px 400px at 80% -10%, rgb(255 255 255 / .08), transparent 60%),
+      linear-gradient(160deg, var(--iacs-navy) 0%, #0b2a8f 100%);
+    color: #fff;
+  }
+  .hero-inner { padding-block: clamp(3rem, 9vw, 6.5rem); text-align: center; max-width: 54rem; }
+  .hero-inst { font-size: clamp(15px, 2.2vw, 19px); font-weight: 600; letter-spacing: .02em; margin: 0 0 .35rem; color: #fff; }
+  .hero-note { font-size: 12px; line-height: 1.5; color: #c9d2ff; margin: 0 auto 1.75rem; max-width: 40rem; }
+  .hero h1 { font-size: clamp(2rem, 5.5vw, 3.25rem); font-weight: 700; line-height: 1.1; margin: 0 0 1rem; color: #fff; letter-spacing: -.01em; }
+  .hero-lead { font-size: clamp(15px, 2vw, 18px); line-height: 1.6; color: #e3e8ff; margin: 0 auto 2rem; max-width: 40rem; }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: .75rem; justify-content: center; }
+
+  .home-sections { padding-block: 3rem 1rem; scroll-margin-top: 1rem; }
+  .home-section { margin-bottom: 3.5rem; }
+  .section-title { font-size: 1.35rem; font-weight: 700; color: var(--text-strong); margin: 0 0 .35rem; }
+  .section-sub { color: var(--text-muted); margin: 0 0 1.25rem; font-size: 14px; }
+  .home-section .stats-head { margin-bottom: 1.25rem; }
+
+  .video-grid { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); }
+  .video-card figcaption { margin-top: .6rem; font-size: 14px; font-weight: 600; color: var(--text-strong); }
+  .video-frame { position: relative; aspect-ratio: 16 / 9; border-radius: var(--radius-card); overflow: hidden; background: var(--surface-alt); border: 1px solid var(--line); }
+  .video-frame iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .video-soon { display: grid; place-content: center; justify-items: center; gap: .4rem; color: var(--text-muted); font-size: 13px; }
+  .video-soon .bi { font-size: 2.4rem; color: var(--accent); opacity: .6; }
+
+  .about-card { height: 100%; }
+  .about-card h3 { font-size: 1.1rem; font-weight: 700; display: flex; gap: .5rem; align-items: center; margin: 0 0 .6rem; color: var(--text-strong); }
+  .about-card h3 .bi { color: var(--accent); }
+  .about-card p { line-height: 1.65; margin: 0 0 .9rem; }
+  .about-card a { font-weight: 600; display: inline-flex; gap: .35rem; align-items: center; }
+}
+
+/* ---------- Footer (all pages): contacts, help desk, links ---------- */
+@layer custom {
+  .footer-grid { display: grid; gap: 1.75rem 2.5rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); padding-block: 2rem 1.5rem; }
+  .footer-grid > :first-child { grid-column: span 1; }
+  @media (min-width: 900px) { .footer-grid { grid-template-columns: 1.4fr 1fr; } }
+  .footer-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--text-strong); margin: 0 0 .75rem; }
+  .footer-contacts, .footer-links { list-style: none; padding: 0; margin: 0; }
+  .footer-contacts li { display: flex; justify-content: space-between; gap: 1rem; padding: .35rem 0; border-bottom: 1px dashed var(--line); }
+  .footer-contacts li:last-child { border-bottom: 0; }
+  .footer-ext { font-weight: 600; color: var(--text-strong); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .footer-grid p { margin: 0; line-height: 1.6; }
+  .footer-links li { padding: .2rem 0; }
+  .footer-bottom { border-top: 1px solid var(--line); }
+}
+
+/* Hero buttons sit outside the cascade layer so they win over Bootstrap's .btn colours. */
+.hero-actions .btn { min-width: 11rem; font-weight: 600; display: inline-flex; gap: .5rem; justify-content: center; align-items: center; }
+.hero-actions .hero-btn-primary { background: #fff; color: #041353; border: 1px solid #fff; }
+.hero-actions .hero-btn-primary:hover { background: #e8ecff; color: #041353; }
+.hero-actions .hero-btn-secondary { background: transparent; color: #fff; border: 1px solid rgb(255 255 255 / .7); }
+.hero-actions .hero-btn-secondary:hover { background: rgb(255 255 255 / .12); color: #fff; }
+
+/* 150 years badge: golden ring with a slowly sweeping shine. */
+@layer custom {
+  .brand-ring {
+    position: relative; display: grid; place-items: center; flex-shrink: 0;
+    padding: 3px; border-radius: 50%; isolation: isolate;
+    background: conic-gradient(from 210deg, #8a6212, #e9c766, #fff3c4, #c99a2e, #8a6212, #d9b04a, #fff3c4, #b58520, #8a6212);
+    box-shadow: 0 0 0 1px rgb(255 226 140 / .35), 0 0 10px rgb(255 200 80 / .45);
+  }
+  /* A narrow band of light that travels round the ring. */
+  .brand-ring::before {
+    content: ""; position: absolute; inset: 0; border-radius: 50%; z-index: -1; pointer-events: none;
+    background: conic-gradient(from 0deg, transparent 0 78%, rgb(255 255 255 / .95) 86%, transparent 94%);
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+            mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+  }
+  .brand-ring .brand-150 { position: relative; z-index: 1; background: #fff; }
+  @media (prefers-reduced-motion: no-preference) {
+    .brand-ring::before { animation: brand-ring-shine 3.5s linear infinite; z-index: 2; }
+    .brand-ring { animation: brand-ring-glow 3.5s ease-in-out infinite; }
+  }
+  @keyframes brand-ring-shine { to { transform: rotate(1turn); } }
+  @keyframes brand-ring-glow {
+    0%, 100% { box-shadow: 0 0 0 1px rgb(255 226 140 / .35), 0 0 8px rgb(255 200 80 / .35); }
+    50%      { box-shadow: 0 0 0 1px rgb(255 226 140 / .55), 0 0 16px rgb(255 205 90 / .7); }
+  }
+}
+
+/* ---------- Guided tour (public/js/tour.js, driver.js) ---------- */
+@layer custom {
+  .hero-tour { margin-top: 1.4rem; background: none; border: 0; color: #dfe5ff; font: inherit; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; display: inline-flex; gap: .4rem; align-items: center; }
+  .hero-tour:hover { color: #fff; }
+  .page-head-tour { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; align-items: flex-start; justify-content: space-between; }
+  .page-head-tour > div { flex: 1 1 22rem; }
+}
+/* driver.js ships unlayered CSS, so these overrides are unlayered too. */
+.driver-popover.jc-tour {
+  font-family: var(--bs-body-font-family);
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / .22);
+  max-width: min(380px, calc(100vw - 24px)); padding: 18px 18px 14px;
+}
+.driver-popover.jc-tour .driver-popover-title { font-size: 16px; font-weight: 700; color: var(--text-strong); margin-bottom: 6px; }
+.driver-popover.jc-tour .driver-popover-description { font-size: 14px; line-height: 1.6; color: var(--text); }
+.driver-popover.jc-tour .driver-popover-progress-text { font-size: 12px; color: var(--text-muted); }
+.driver-popover.jc-tour .driver-popover-footer { margin-top: 14px; gap: 6px; }
+.driver-popover.jc-tour .driver-popover-footer button {
+  font: 600 13px var(--bs-body-font-family); text-shadow: none; border-radius: 6px; padding: 6px 12px;
+  background: var(--surface-alt); color: var(--text-strong); border: 1px solid var(--line);
+}
+.driver-popover.jc-tour .driver-popover-footer .driver-popover-next-btn { background: #041353; color: #fff; border-color: #041353; }
+.driver-popover.jc-tour .driver-popover-footer .driver-popover-next-btn:hover { background: #0a1f73; }
+.driver-popover.jc-tour .driver-popover-close-btn { color: var(--text-muted); }
+.driver-popover.jc-tour .driver-popover-arrow-side-left.driver-popover-arrow { border-left-color: var(--surface); }
+.driver-popover.jc-tour .driver-popover-arrow-side-right.driver-popover-arrow { border-right-color: var(--surface); }
+.driver-popover.jc-tour .driver-popover-arrow-side-top.driver-popover-arrow { border-top-color: var(--surface); }
+.driver-popover.jc-tour .driver-popover-arrow-side-bottom.driver-popover-arrow { border-bottom-color: var(--surface); }

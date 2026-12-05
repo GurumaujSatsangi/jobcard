@@ -7,8 +7,9 @@ import crypto from "node:crypto";
 import { query, withTransaction, nextArnNumber } from "../db.js";
 import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import { notifySubmitted } from "../mailer.js";
+import { techniciansOfJob } from "../assignments.js";
 import {
-  SECTIONS, AC_ITEM_TYPES, STATUS, isAllowedEmail, emailRuleText, ROOM_SECTIONS, sectionLabel, itemTypeLabel, normalizeCrewSerial,
+  SECTIONS, AC_ITEM_TYPES, STATUS, isAllowedEmail, emailRuleText, sectionLabel, itemTypeLabel, normalizeCrewSerial,
   arnFor, arnFromParam,
 } from "../constants.js";
 
@@ -179,15 +180,14 @@ router.get("/job-cards/:arn", async (req, res, next) => {
   try {
     const arn = arnFromParam(req.params.arn);
     const { rows } = await query(
-      `SELECT jc.*, ta.name AS ta_name, ta.phone AS ta_phone, ta.mobile AS ta_mobile, IF(ta.id IS NULL, jc.technician_amc_name, ta.amc_name) AS ta_amc
-         FROM job_cards jc LEFT JOIN technician_accounts ta ON ta.id = jc.technician_id
-        WHERE jc.arn = ?`,
+      "SELECT jc.* FROM job_cards jc WHERE jc.arn = ?",
       [arn],
     );
     const jc = rows[0];
     if (!jc) {
       return res.status(404).json({ error: "No Job Card Application found for this ARN." });
     }
+    const techs = await techniciansOfJob(jc.id);
     const ts = (d) =>
       d ? new Date(d).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : null;
 
@@ -198,8 +198,11 @@ router.get("/job-cards/:arn", async (req, res, next) => {
         key: "assigned",
         title: "Technician Assigned",
         at: ts(jc.assigned_at),
+        // Each assigned technician with a contact (mobile, else extension).
         details: jc.assigned_at
-          ? { technician: jc.ta_name ?? jc.technician_name, mobile: jc.ta_mobile || null, phone: jc.ta_phone ?? jc.technician_phone, amcName: jc.ta_amc || null }
+          ? { technicians: techs.length
+              ? techs.map((t) => ({ name: t.name, mobile: t.mobile || null, phone: t.phone || null }))
+              : [{ name: jc.technician_name, mobile: null, phone: jc.technician_phone || null }] }
           : null,
       },
       {
@@ -227,7 +230,10 @@ router.get("/job-cards/:arn", async (req, res, next) => {
   }
 });
 
-function validate(body) {
+function validate(rawBody) {
+  // A request with no form fields (or not multipart) has no body: treat it as
+  // empty so it gets "required" errors instead of crashing the server.
+  const body = rawBody && typeof rawBody === "object" ? rawBody : {};
   const errors = {};
   const s = (k) => (typeof body[k] === "string" ? body[k].trim() : "");
   const data = {
@@ -265,15 +271,19 @@ function validate(body) {
     data.itemType = null;
     data.crewSerialNumber = null;
   }
-  // Non-AC sections: Faculty / Guide / Lab In-Charge; Electrical and Intercom also Room / Lab number.
-  if (data.section && data.section !== "AC_REFRIGERATION") {
-    if (!data.labInCharge) errors.labInCharge = "Faculty / Guide / Lab In-Charge is required.";
-    else if (data.labInCharge.length > 255) errors.labInCharge = "Keep this under 255 characters.";
-  } else data.labInCharge = "";
-  if (ROOM_SECTIONS.includes(data.section)) {
+  // Room / Lab number and Faculty / Guide / Lab In-Charge are required for every
+  // job card except an AC with a CREW number (those details come from the AC database).
+  const needsLocation = Boolean(data.section)
+    && !(data.section === "AC_REFRIGERATION" && data.itemType === "AIR_CONDITIONER");
+  if (needsLocation) {
     if (!data.roomNumber) errors.roomNumber = "Room Number / Lab Number is required.";
     else if (data.roomNumber.length > 64) errors.roomNumber = "Keep this under 64 characters.";
-  } else data.roomNumber = "";
+    if (!data.labInCharge) errors.labInCharge = "Faculty / Guide / Lab In-Charge is required.";
+    else if (data.labInCharge.length > 255) errors.labInCharge = "Keep this under 255 characters.";
+  } else {
+    data.roomNumber = "";
+    data.labInCharge = "";
+  }
   for (const k of ["firstName", "lastName", "department"]) {
     if (data[k].length > 255 && !errors[k]) errors[k] = "Keep this under 255 characters.";
   }

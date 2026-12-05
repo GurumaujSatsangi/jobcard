@@ -135,9 +135,9 @@ const receiptButton = (url, size) => url
   ? `<a class="btn btn-subtle theme-secondary ${size}" href="${esc(url)}" target="_blank" rel="noopener" title="Download the job card PDF"><i class="bi bi-file-earmark-arrow-down" aria-hidden="true"></i> Receipt</a>`
   : `<button type="button" class="btn btn-subtle theme-secondary ${size}" disabled title="Available after a technician is assigned"><i class="bi bi-file-earmark-arrow-down" aria-hidden="true"></i> Receipt</button>`;
 
-// "Name — AMC Staff (Company) (Ext. 123)" for technician pickers.
+// "Name (Ext. 123)" for technician pickers; children are indented under their parent.
 const techLabel = (t) =>
-  esc(`${t.name}${t.amcName ? ` — AMC Staff (${t.amcName})` : ""}${t.phone ? ` (Ext. ${t.phone})` : ""}`);
+  `${t.role === "CHILD" ? "   ↳ " : ""}${esc(t.name)}${t.phone ? ` (Ext. ${esc(t.phone)})` : ""}`;
 
 // What happened to the Telegram message sent on assignment.
 const alertNote = (status, asHtml = true) => {
@@ -201,7 +201,9 @@ const statusPill = (s) =>
       j.detailsCorrect === false && ["AC details", "Indentor said the AC details were <strong>not</strong> correct"],
       ["Description", esc(j.description)],
       ["Submitted", dash(j.submittedOn)],
-      ["Technician", j.technician ? `${esc(j.technician)}${j.technicianPhone ? ` · Ext. ${esc(j.technicianPhone)}` : ""}${j.technicianAmc ? ` <span class="pill pill-amc">AMC Staff</span><div>AMC: ${esc(j.technicianAmc)}</div>` : ""}<div class="small text-muted-2">Assigned ${dash(j.assignedAt)}</div>` : "Not assigned yet"],
+      [j.assigned.length > 1 ? "Technicians" : "Technician", j.assigned.length
+        ? `${j.assigned.map((t) => `<div>${esc(t.name)}${t.contact ? ` · ${esc(t.contact)}` : ""}</div>`).join("")}<div class="small text-muted-2">Assigned ${dash(j.assignedAt)}</div>`
+        : "Not assigned yet"],
       j.materials && ["Materials issued", `${esc(j.materials)}<div class="small text-muted-2">${dash(j.materialIssuedAt)}</div>`],
       j.closedAt && ["Closed", dash(j.closedAt)],
       ["Files", j.files.length
@@ -209,8 +211,16 @@ const statusPill = (s) =>
         : "None"],
     ].filter(Boolean);
 
-    const options = j.technicians.map((t) =>
-      `<option value="${t.id}" ${t.id === j.technicianId ? "selected" : ""}>${techLabel(t)}</option>`).join("");
+    // Checkboxes: parents with their children indented below them.
+    const assignedIds = new Set(j.assigned.map((t) => t.id));
+    const checks = j.technicians.map((t) => `
+      <label class="choice tech-check ${t.role === "CHILD" ? "is-child" : ""}">
+        <input class="checkbox" type="checkbox" name="technicianIds" value="${t.id}" ${assignedIds.has(t.id) ? "checked" : ""}
+               ${t.role === "CHILD" && t.parentId ? `data-parent="${t.parentId}"` : ""}>
+        <span>${esc(t.name)}${t.phone ? ` <span class="text-muted-2">(Ext. ${esc(t.phone)})</span>` : ""}${t.role === "CHILD" ? ' <span class="small text-muted-2">child</span>' : ""}</span>
+      </label>`).join("");
+    const hasHierarchy = j.technicians.some((t) => t.role === "CHILD" && t.parentId);
+    const hasTech = j.assigned.length > 0;
 
     detail.innerHTML = `
       <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-4">
@@ -223,30 +233,46 @@ const statusPill = (s) =>
       ${j.closed ? "" : `
       <form class="assign-box" data-assign novalidate>
         <div class="flash flash-err" data-form-error role="alert" hidden></div>
-        <label class="form-label" for="assignTech">${j.technician ? "Reassign to" : "Assign technician"} <span class="text-muted-2 fw-normal">(${esc(j.sectionLabel)})</span></label>
-        ${j.technicians.length ? `
-        <div class="input-group">
-          <select class="form-control" id="assignTech" name="technicianId">
-            ${j.technicianId ? "" : '<option value="">Choose a technician…</option>'}${options}
-          </select>
-          <button type="submit" class="btn btn-solid theme-primary">${j.technician ? "Reassign" : "Assign"}</button>
-        </div>` : '<p class="text-muted-2 mb-0">No active technicians in this section yet.</p>'}
+        <fieldset>
+          <legend class="form-label">${hasTech ? "Change technicians" : "Assign technicians"} <span class="text-muted-2 fw-normal">(${esc(j.sectionLabel)}; choose one or more)</span></legend>
+          ${j.technicians.length ? `
+          ${hasHierarchy ? '<p class="small text-muted-2 mb-2">Choosing a child technician also chooses their parent; the job shows in the parent\'s login.</p>' : ""}
+          <div class="tech-checks">${checks}</div>
+          <button type="submit" class="btn btn-solid theme-primary mt-3">${hasTech ? "Save technicians" : "Assign"}</button>`
+          : '<p class="text-muted-2 mb-0">No active technicians in this section yet.</p>'}
+        </fieldset>
         <div class="flash flash-ok mt-3" data-ok hidden></div>
       </form>`}`;
 
     const form = $("[data-assign]", detail);
+    // Child checked -> its parent is checked too; parent unchecked -> its children too.
+    form?.addEventListener("change", (e) => {
+      const box = e.target;
+      if (box.name !== "technicianIds") return;
+      if (box.checked && box.dataset.parent) {
+        const parent = $(`input[name=technicianIds][value="${box.dataset.parent}"]`, form);
+        if (parent) parent.checked = true;
+      }
+      if (!box.checked) {
+        $$(`input[data-parent="${box.value}"]`, form).forEach((c) => { c.checked = false; });
+      }
+    });
     form?.addEventListener("submit", async (e) => {
       e.preventDefault();
       clearFormError(form);
       const btn = $("button[type=submit]", form);
-      const technicianId = Number(form.technicianId.value);
-      if (!technicianId) return showFormError(form, { message: "Choose a technician." });
-      setBusy(btn, true, "Assigning…");
+      const technicianIds = $$("input[name=technicianIds]:checked", form).map((c) => Number(c.value));
+      if (!technicianIds.length) return showFormError(form, { message: "Choose at least one technician." });
+      setBusy(btn, true, "Saving…");
       try {
-        const { telegramAlert } = await api(`/admin/api/job-cards/${arnPath(j.arn)}/assign`, { method: "POST", body: { technicianId } });
+        const { telegramAlerts } = await api(`/admin/api/job-cards/${arnPath(j.arn)}/assign`, { method: "POST", body: { technicianIds } });
         await openJob(j.arn);
         const ok = $("[data-ok]", detail);
-        if (ok) { ok.innerHTML = `<i class="bi bi-check-circle"></i><span>Technician assigned. It now shows on their My Jobs page. ${alertNote(telegramAlert)}</span>`; ok.hidden = false; }
+        // Telegram result per newly added technician (children without Telegram: their parent is alerted).
+        const notes = (telegramAlerts ?? [])
+          .filter((a) => !(a.child && a.status === "not_linked"))
+          .map((a) => `${a.name}: ${alertNote(a.status, false)}`);
+        if (ok) { ok.innerHTML = `<i class="bi bi-check-circle"></i><span>Technicians saved. The job shows on their (or their parent's) My Jobs page.${notes.length ? `<br>${esc(notes.join(" "))}` : ""}</span>`; ok.hidden = false; }
         list.reload();
       } catch (err) {
         setBusy(btn, false);
@@ -572,6 +598,13 @@ const statusPill = (s) =>
     $$("[data-tab]", dialog).forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
     $("[data-filters] input", dialog).placeholder = tab === "acs"
       ? "Search CREW number, room, in-charge or school" : "Search reference or CREW number";
+    // "Not raised" only makes sense for the ACs list (applications are all raised).
+    const statusSel = $("[data-filters] select[name=psStatus]", dialog);
+    const notRaised = statusSel && $("option[data-acs-only]", statusSel);
+    if (notRaised) {
+      notRaised.hidden = notRaised.disabled = tab !== "acs";
+      if (tab !== "acs" && statusSel.value === "none") statusSel.value = "";
+    }
     list.load(1);
   }
   $$("[data-tab]", dialog).forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
@@ -598,7 +631,7 @@ const statusPill = (s) =>
     try {
       const techs = await api("/admin/api/technicians?section=AC_REFRIGERATION");
       techSelect.innerHTML = techs.length
-        ? `<option value="">Choose a technician…</option>${techs.map((t) => `<option value="${t.id}">${techLabel(t)}</option>`).join("")}`
+        ? `<option value="">Choose a technician…</option>${techs.map((t) => `<option value="${t.id}">${techLabel(t)}${t.role === "CHILD" ? " (child)" : ""}</option>`).join("")}`
         : '<option value="">No active AC technicians</option>';
     } catch (err) {
       showFormError(form, err);

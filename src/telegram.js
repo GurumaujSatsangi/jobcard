@@ -206,6 +206,7 @@ export function jobAssignedText(jc, { reassigned = false } = {}) {
     + line("Room / Lab No.", jc.roomNumber)
     + line("Faculty / Guide / Lab In-Charge", jc.inCharge)
     + line("Work", jc.description?.length > 300 ? `${jc.description.slice(0, 300)}…` : jc.description)
+    + (jc.team?.length > 1 ? line("Technicians", jc.team.join(", ")) : "")
     + "\n\nOpen My Jobs on the Online Job Card Portal for details.";
 }
 
@@ -218,6 +219,7 @@ export function serviceAssignedText(ps) {
     + line("Room No.", ps.roomNumber)
     + line("Place", ps.school)
     + line("Requested by", ps.requestedBy)
+    + line("Technician", ps.technician)
     + "\n\nOpen My Jobs on the Online Job Card Portal for details.";
 }
 
@@ -238,7 +240,7 @@ export function passcodeText(name, passcode, { reset = false } = {}) {
   ].join("\n");
 }
 
-// Tell the previous technician a job was moved to someone else.
+// Tell a technician they were taken off a job card.
 export function jobRemovedText(arn) {
-  return `ℹ️ Job card <code>${html(arn)}</code> has been reassigned to another technician. You no longer need to attend to it.`;
+  return `ℹ️ Job card <code>${html(arn)}</code> is no longer assigned to you. You no longer need to attend to it.`;
 }

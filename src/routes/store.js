@@ -13,6 +13,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { query, withTransaction, nextItemCode } from "../db.js";
+import { techNamesSql } from "../assignments.js";
 import { STATUS, STORE_UNITS, sectionLabel, arnFromParam } from "../constants.js";
 import { itemIssuesPdf } from "../item-issues-pdf.js";
 import { itemBarcodePng, keytagSheetPdf } from "../item-keytag.js";
@@ -80,10 +81,9 @@ async function loadJobCard(q, arn, { lock = false } = {}) {
   const { rows: [jc] } = await q(
     `SELECT jc.id, jc.arn, jc.first_name, jc.last_name, jc.department, jc.section, jc.status,
             jc.crew_serial_number, jc.description, jc.assigned_at,
-            COALESCE(t.name, jc.technician_name) AS tech_name, COALESCE(t.phone, jc.technician_phone) AS tech_phone, IF(t.id IS NULL, jc.technician_amc_name, t.amc_name) AS tech_amc,
+            ${techNamesSql("jc")} AS tech_name,
             COALESCE(a.room_number, jc.room_number) AS room_number, COALESCE(a.in_charge, jc.lab_in_charge) AS in_charge
        FROM job_cards jc
-       LEFT JOIN technician_accounts t ON t.id = jc.technician_id
        LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
       WHERE jc.arn = ? ${lock ? "FOR UPDATE" : ""}`,
     [arnFromParam(arn)],
@@ -131,8 +131,7 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
     crewSerialNumber: jc.section === "AC_REFRIGERATION" ? jc.crew_serial_number : null,
     roomNumber: jc.room_number,
     inCharge: jc.in_charge,
-    technician: jc.tech_name ? `${jc.tech_name}${jc.tech_phone ? ` (Ext. ${jc.tech_phone})` : ""}` : null,
-    technicianAmc: jc.tech_amc || null,
+    technician: jc.tech_name || null,
     description: jc.description,
     slips: await loadSlips(query, jc.id),
   });

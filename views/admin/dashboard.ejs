@@ -165,6 +165,19 @@
 
       <form class="toolbar" data-filters role="search">
         <input type="search" class="form-control" name="q" placeholder="Search CREW number, room, in-charge or school" aria-label="Search">
+        <select class="form-control" name="ps" aria-label="Preventive service">
+          <option value="">All services</option>
+          <option value="1">PS1</option>
+          <option value="2">PS2</option>
+          <option value="3">PS3</option>
+          <option value="4">PS4</option>
+        </select>
+        <select class="form-control" name="psStatus" aria-label="Service status">
+          <option value="">Any status</option>
+          <option value="none" data-acs-only>Not raised</option>
+          <option value="open">Raised, pending</option>
+          <option value="done">Completed</option>
+        </select>
       </form>
       <div class="list-area" data-list></div>
     </div>
@@ -280,8 +293,25 @@
         <h3 class="h5 mb-1" id="techFormTitle"></h3>
         <p class="text-muted-2 small mb-4" id="techFormSub"></p>
 
+        <div class="field" role="radiogroup" aria-labelledby="tRoleLabel" aria-required="true">
+          <span class="field-label" id="tRoleLabel">Technician type <span class="req">*</span></span>
+          <div class="choice-list two-col">
+            <label class="choice" for="tRoleParent"><input class="radio" type="radio" name="role" id="tRoleParent" value="PARENT" required>
+              <span>Parent technician<span class="d-block small text-muted-2">Signs in with a passcode; Telegram required</span></span></label>
+            <label class="choice" for="tRoleChild"><input class="radio" type="radio" name="role" id="tRoleChild" value="CHILD">
+              <span>Child technician<span class="d-block small text-muted-2">Works under a parent; no passcode or Telegram</span></span></label>
+          </div>
+          <div class="invalid-feedback" data-for="role"></div>
+        </div>
+        <div class="field" id="parentField" hidden>
+          <label class="form-label" for="tParent">Parent technician <span class="req">*</span></label>
+          <select class="form-control" id="tParent" name="parentId"></select>
+          <div class="form-text">Jobs assigned to this child technician show in the parent technician's login.</div>
+          <div class="invalid-feedback" data-for="parentId"></div>
+        </div>
+
         <% const botUrl = `https://t.me/${telegramBot}`; %>
-        <div class="tg-steps" id="tgSteps">
+        <div class="tg-steps" id="tgSteps" hidden>
           <h4><i class="bi bi-telegram" aria-hidden="true"></i> Before you add a technician</h4>
           <p>The technician must do these steps on their own phone first. It takes about one minute.</p>
           <ol>
@@ -314,22 +344,23 @@
         </div>
         <div class="field" role="radiogroup" aria-labelledby="tTypeLabel" aria-required="true">
           <span class="field-label" id="tTypeLabel">Staff type <span class="req">*</span></span>
-          <div class="choice-list two-col">
+          <div class="choice-list three-col">
             <label class="choice" for="tTypeIacs"><input class="radio" type="radio" name="staffType" id="tTypeIacs" value="IACS" required> <span>IACS Staff</span></label>
             <label class="choice" for="tTypeAmc"><input class="radio" type="radio" name="staffType" id="tTypeAmc" value="AMC"> <span>AMC Staff</span></label>
+            <label class="choice" for="tTypeAgency"><input class="radio" type="radio" name="staffType" id="tTypeAgency" value="AGENCY"> <span>Agency Staff</span></label>
           </div>
           <div class="invalid-feedback" data-for="staffType"></div>
         </div>
-        <div class="field" id="amcField" hidden>
-          <label class="form-label" for="tAmc">Name of the AMC <span class="req">*</span></label>
-          <input type="text" class="form-control" id="tAmc" name="amcName" maxlength="120" autocomplete="off">
-          <div class="invalid-feedback" data-for="amcName"></div>
+        <div class="field" id="orgField" hidden>
+          <label class="form-label" for="tOrg"><span id="tOrgLabel">Name of the AMC</span> <span class="req">*</span></label>
+          <input type="text" class="form-control" id="tOrg" name="orgName" maxlength="120" autocomplete="off">
+          <div class="invalid-feedback" data-for="orgName"></div>
         </div>
         <div class="row g-4">
           <div class="col-12 md:col-6 field">
             <label class="form-label" for="tMobile">Mobile Number <span class="req">*</span></label>
             <input type="tel" class="form-control" id="tMobile" name="mobile" inputmode="numeric" maxlength="15" placeholder="10-digit mobile number" autocomplete="off" required>
-            <div class="form-text">Must be the number the technician uses on Telegram.</div>
+            <div class="form-text" id="tMobileHint">Must be the number the technician uses on Telegram.</div>
             <div class="invalid-feedback" data-for="mobile"></div>
           </div>
           <div class="col-12 md:col-6 field">

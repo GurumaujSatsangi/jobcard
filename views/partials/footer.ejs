@@ -1,7 +1,25 @@
 <footer class="site-footer mt-auto">
-  <div class="container inner">
-    <span>&copy; <%= year %> Indian Association for the Cultivation of Science &middot; Designed &amp; developed by IACS CREW</span>
-    <a href="https://www.iacs.res.in/" target="_blank" rel="noopener">iacs.res.in</a>
+  <div class="container footer-grid">
+    <section aria-labelledby="footContacts">
+      <h2 class="footer-title" id="footContacts">Section contacts</h2>
+      <ul class="footer-contacts">
+        <% SECTIONS.forEach(s => { %>
+        <li><span><%= s.label %></span><span class="footer-ext">Ext. <%= s.extension %></span></li>
+        <% }) %>
+      </ul>
+    </section>
+    <section aria-labelledby="footHelp">
+      <h2 class="footer-title" id="footHelp">Help desk</h2>
+      <p>In case of any queries, please feel free to reach out to us at
+        <a href="mailto:<%= HELPDESK.email %>"><%= HELPDESK.email %></a>
+        or contact us at Extension Number <strong><%= HELPDESK.extension %></strong>.</p>
+    </section>
+  </div>
+  <div class="footer-bottom">
+    <div class="container inner">
+      <span>&copy; <%= year %> Indian Association for the Cultivation of Science &middot; Designed &amp; developed by IACS CREW</span>
+      <a href="https://www.iacs.res.in/" target="_blank" rel="noopener">iacs.res.in</a>
+    </div>
   </div>
 </footer>
 

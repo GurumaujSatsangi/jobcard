@@ -1,0 +1,96 @@
+<%- include("partials/head") %>
+<%- include("partials/header") %>
+
+<main class="flex-grow-1">
+  <!-- Hero -->
+  <section class="hero" aria-labelledby="heroTitle">
+    <div class="container hero-inner">
+      <h1 id="heroTitle">Online Job Card Portal</h1>
+      <p class="hero-lead">Effortlessly apply for and stay updated on job cards for the AC &amp; Refrigeration, Glass Blowing, Electrical, Mechanical and Intercom / EPABX Sections.</p>
+      <div class="hero-actions">
+        <a class="btn btn-lg hero-btn-primary" href="/dashboard">Get started <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+        <a class="btn btn-lg hero-btn-secondary" href="#more">Know more <i class="bi bi-arrow-down" aria-hidden="true"></i></a>
+      </div>
+      <button type="button" class="hero-tour" data-tour-start><i class="bi bi-signpost-split" aria-hidden="true"></i> New here? Take a quick tour of the portal</button>
+    </div>
+  </section>
+
+  <div class="container home-sections" id="more">
+    <!-- Realtime statistics (public/js/stats.js), refreshed every 10 minutes -->
+    <section class="stats home-section" id="stats" aria-labelledby="statsTitle">
+      <div class="stats-head">
+        <h2 class="section-title m-0" id="statsTitle">Realtime statistics</h2>
+        <span class="small text-muted-2" id="statsUpdated" aria-live="polite">Loading…</span>
+      </div>
+      <div class="row g-5">
+        <div class="col-12 md:col-6">
+          <figure class="panel panel-body chart-card m-0" data-chart="ac">
+            <figcaption class="chart-title">AC &amp; Refrigeration Section</figcaption>
+            <p class="chart-sub">Job cards submitted by users vs preventive services</p>
+            <div class="chart-body"></div>
+          </figure>
+        </div>
+        <div class="col-12 md:col-6">
+          <figure class="panel panel-body chart-card m-0" data-chart="sections">
+            <figcaption class="chart-title">Job cards by section</figcaption>
+            <p class="chart-sub">All job card applications, by the section they were sent to</p>
+            <div class="chart-body"></div>
+          </figure>
+        </div>
+      </div>
+      <div class="chart-tip" id="chartTip" role="status" hidden></div>
+    </section>
+
+    <!-- Videos (src/constants.js: VIDEOS) -->
+    <section class="home-section" aria-labelledby="videosTitle">
+      <h2 class="section-title" id="videosTitle">Videos</h2>
+      <p class="section-sub">Short guides on using the portal.</p>
+      <div class="video-grid">
+        <% if (VIDEOS.length) { %>
+          <% VIDEOS.forEach((v) => { %>
+          <figure class="video-card m-0">
+            <div class="video-frame">
+              <iframe src="https://www.youtube-nocookie.com/embed/<%= encodeURIComponent(v.youtubeId) %>" title="<%= v.title %>" loading="lazy"
+                      allow="accelerometer; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>
+            </div>
+            <figcaption><%= v.title %></figcaption>
+          </figure>
+          <% }) %>
+        <% } else { %>
+          <% ["How to apply for a job card", "Tracking your application", "Using the technician portal"].forEach((t) => { %>
+          <figure class="video-card m-0">
+            <div class="video-frame video-soon">
+              <i class="bi bi-play-circle" aria-hidden="true"></i>
+              <span>Video coming soon</span>
+            </div>
+            <figcaption><%= t %></figcaption>
+          </figure>
+          <% }) %>
+        <% } %>
+      </div>
+    </section>
+
+    <!-- About us (from the earlier portal) -->
+    <section class="home-section" id="about" aria-labelledby="aboutTitle">
+      <h2 class="section-title" id="aboutTitle">About us</h2>
+      <div class="row g-5">
+        <div class="col-12 md:col-6">
+          <article class="panel panel-body about-card">
+            <h3><i class="bi bi-tools" aria-hidden="true"></i> Workshop</h3>
+            <p>Workshop provides essential services to the scientists and also maintenance services in Carpentry, Electrical, Electronics, Glass Blowing, Mechanical &amp; Refrigeration &amp; Air Conditioning system in IACS. There are six sections and stores in Workshop to cater these services.</p>
+            <a href="http://iacs.res.in/maincontroller.php?navid=15&amp;subnavid=30&amp;resubnavid=27" target="_blank" rel="noopener">Read more <i class="bi bi-box-arrow-up-right" aria-hidden="true"></i></a>
+          </article>
+        </div>
+        <div class="col-12 md:col-6">
+          <article class="panel panel-body about-card">
+            <h3><i class="bi bi-diagram-3" aria-hidden="true"></i> CREW</h3>
+            <p>CREW ensures coordinated work flow between the Workshop, the Civil Engineering and the Electrical Engineering Sections, the committee also efficiently manages the Liquid N<sub>2</sub> facility.</p>
+            <a href="http://www.iacs.res.in/maincontroller.php?navid=17&amp;subnavid=79&amp;resubnavid=352" target="_blank" rel="noopener">Read more <i class="bi bi-box-arrow-up-right" aria-hidden="true"></i></a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<%- include("partials/footer", { scripts: ["/js/stats.js", "/js/tour.js"] }) %>

@@ -116,14 +116,14 @@
           </div>
         </div>
 
-        <!-- Electrical and Intercom / EPABX only -->
+        <!-- Room/Lab and In-Charge: every job card except an AC with a CREW number (shown by app.js) -->
         <div class="field" id="roomGroup" hidden>
           <label class="form-label" for="roomNumber">Room Number / Lab Number <span class="req">*</span></label>
           <input type="text" class="form-control" id="roomNumber" name="roomNumber" maxlength="64" autocomplete="off">
           <div class="invalid-feedback" data-for="roomNumber">Room Number / Lab Number is required.</div>
         </div>
 
-        <!-- Every section except AC -->
+
         <div class="field" id="inChargeGroup" hidden>
           <label class="form-label" for="labInCharge">Faculty / Guide / Lab In-Charge <span class="req">*</span></label>
           <input type="text" class="form-control" id="labInCharge" name="labInCharge" maxlength="255" autocomplete="off">
@@ -152,13 +152,20 @@
 
     <div id="jobCardSuccess" class="result-box" hidden>
       <i class="bi bi-check-circle" aria-hidden="true"></i>
-      <h3 class="h5 mt-3 mb-1">Application submitted</h3>
-      <p class="text-muted-2 mb-4">Your Application Reference Number (ARN) is</p>
+      <h3 class="h5 mt-3 mb-2">Application Submitted Successfully</h3>
+      <p class="mb-3">Your job card application has been submitted successfully.</p>
+      <p class="text-muted-2 mb-2">Your Application Reference Number (ARN) is</p>
       <div class="arn-chip">
         <span id="successArn"></span>
         <button type="button" class="btn btn-subtle theme-secondary btn-sm btn-icon" id="copyArnBtn" aria-label="Copy ARN"><i class="bi bi-copy" aria-hidden="true"></i></button>
       </div>
-      <p class="small text-muted-2 mt-4 mb-0">Save this ARN. You need it to check the status of your job card.</p>
+      <p class="small text-muted-2 mt-2 mb-4">Please keep this number for future reference.</p>
+      <div class="success-text">
+        <p>You will receive email notifications regarding any updates to your application. You can also track your application status using the link below.</p>
+        <p class="text-center"><button type="button" class="btn btn-outline theme-primary" id="trackArnBtn"><i class="bi bi-search" aria-hidden="true"></i> Track your application</button></p>
+        <p>For any queries or assistance, contact us at <a href="mailto:<%= HELPDESK.email %>"><strong><%= HELPDESK.email %></strong></a> or call <strong>Extension No. <%= HELPDESK.extension %></strong>.</p>
+        <p class="mb-0">Thank you for your patience and cooperation!</p>
+      </div>
     </div>
   </div>
 

@@ -48,13 +48,15 @@ import { openQrScanner } from "/js/qr-scan.js";
     const d = step.details;
     if (!d) return "";
     if (step.key === "assigned") {
-      return `<div class="step-details">
-        <div><span class="label">Technician:</span> ${esc(d.technician) || "—"}
-          ${d.amcName ? '<span class="pill pill-amc">AMC Staff</span>' : '<span class="pill pill-iacs">IACS Staff</span>'}</div>
-        ${d.amcName ? `<div><span class="label">AMC:</span> ${esc(d.amcName)}</div>` : ""}
-        <div><span class="label">Contact:</span> ${d.mobile
-          ? `<a href="tel:+91${esc(d.mobile)}">${esc(d.mobile)}</a>`
-          : d.phone ? `Ext. ${esc(d.phone)}` : "—"}</div>
+      // One block per assigned technician: name and contact (mobile, else extension).
+      const techs = d.technicians ?? [];
+      return `<div class="step-details">${techs.map((t) => `
+        <div class="step-tech">
+          <div><span class="label">Technician:</span> ${esc(t.name) || "—"}</div>
+          <div><span class="label">Contact:</span> ${t.mobile
+            ? `<a href="tel:+91${esc(t.mobile)}">${esc(t.mobile)}</a>`
+            : t.phone ? `Ext. ${esc(t.phone)}` : "—"}</div>
+        </div>`).join("")}
       </div>`;
     }
     if (step.key === "material") {
@@ -179,7 +181,7 @@ import { openQrScanner } from "/js/qr-scan.js";
     }
   });
 
-  statusResult.addEventListener("click", (e) => {
+  statusResult?.addEventListener("click", (e) => { // status window only on /dashboard
     const view = e.target.closest("[data-view-arn]");
     if (view) {
       // Show this ARN's tracker, with a way back to the list.
@@ -204,16 +206,21 @@ import { openQrScanner } from "/js/qr-scan.js";
   });
 
   // Links in emails: /?arn=WS-AC-0000001 opens the status window for that ARN.
-  const linkedArn = new URLSearchParams(location.search).get("arn");
-  if (linkedArn && statusForm && /^[A-Za-z0-9/-]{4,32}$/.test(linkedArn)) {
-    history.replaceState(null, "", location.pathname); // don't reopen on refresh
+  // Open the status window and look up an ARN.
+  function openStatusFor(arn) {
     const statusDialogEl = $("#statusDialog");
     statusDialogEl.addEventListener("shown.bs.dialog", function fill() {
       statusDialogEl.removeEventListener("shown.bs.dialog", fill);
-      arnInput.value = linkedArn.toUpperCase().replace(/-/g, "/");
+      arnInput.value = String(arn).toUpperCase().replace(/-/g, "/");
       statusForm.requestSubmit();
     });
     Dialog.getOrCreateInstance(statusDialogEl).show();
+  }
+
+  const linkedArn = new URLSearchParams(location.search).get("arn");
+  if (linkedArn && statusForm && /^[A-Za-z0-9/-]{4,32}$/.test(linkedArn)) {
+    history.replaceState(null, "", location.pathname); // don't reopen on refresh
+    openStatusFor(linkedArn);
   }
 
   /* ---------- New job card ---------- */
@@ -255,9 +262,13 @@ import { openQrScanner } from "/js/qr-scan.js";
     $("#detailsNoHint").hidden = true;
   }
 
-  const ROOM_SECTIONS = ["ELECTRICAL", "INTERCOM_EPABX"];
-  const needsRoom = () => ROOM_SECTIONS.includes(form.section.value);
-  const needsInCharge = () => Boolean(form.section.value) && !isAC();
+  // Room / Lab number and Faculty / Guide / Lab In-Charge: required for every
+  // job card except an AC with a CREW number. In the AC section they appear
+  // once "Refrigerators" (or any non-CREW item) is chosen.
+  const needsLocation = () => Boolean(form.section.value)
+    && (!isAC() || (Boolean(form.itemType.value) && form.itemType.value !== "AIR_CONDITIONER"));
+  const needsRoom = needsLocation;
+  const needsInCharge = needsLocation;
 
   function syncConditionalFields() {
     $("#roomGroup").hidden = !needsRoom();
@@ -590,6 +601,14 @@ import { openQrScanner } from "/js/qr-scan.js";
   // Start fresh next time the dialog opens after a successful submission.
   $("#newJobCardDialog").addEventListener("hidden.bs.dialog", () => {
     if (form.hidden) resetJobCard();
+  });
+
+  // "Track your application" after submitting: close this window, open the status.
+  $("#trackArnBtn").addEventListener("click", () => {
+    const arn = $("#successArn").textContent.trim();
+    const jobDialogEl = $("#newJobCardDialog");
+    jobDialogEl.addEventListener("hidden.bs.dialog", () => openStatusFor(arn), { once: true });
+    Dialog.getOrCreateInstance(jobDialogEl).hide();
   });
 
   $("#copyArnBtn").addEventListener("click", async (e) => {

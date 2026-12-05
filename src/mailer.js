@@ -136,7 +136,7 @@ const HELP_EXT = "1703";
 // Track link: the portal's status window opened on this ARN.
 const trackLink = (arn) => {
   const base = env("APP_URL")?.replace(/\/+$/, "");
-  return base ? `${base}/?arn=${encodeURIComponent(String(arn).replaceAll("/", "-"))}` : null;
+  return base ? `${base}/dashboard?arn=${encodeURIComponent(String(arn).replaceAll("/", "-"))}` : null;
 };
 
 const p = (html, extra = "") => `<p style="margin:0 0 14px;font-family:${FONT};font-size:14px;line-height:1.6;color:#212529;${extra}">${html}</p>`;
@@ -194,26 +194,31 @@ export function notifySubmitted(jc) {
   });
 }
 
-/** After a technician is assigned (or reassigned). */
-export function notifyAssigned(jc, tech) {
-  const contact = tech.mobile ? tech.mobile : tech.phone ? `Ext. ${tech.phone}` : "Not available";
-  const staff = tech.amcName ? `AMC Staff – ${tech.amcName}` : "IACS Staff";
+/** After technicians are assigned (or changed). techs: [{ name, mobile, phone }] */
+export function notifyAssigned(jc, techs) {
+  const list = Array.isArray(techs) ? techs : [techs];
   const row = (label, value) => `<tr>
       <td style="padding:8px 12px;border:1px solid #e3e5ec;background:#f7f8fc;font-family:${FONT};font-size:14px;color:#555;width:40%">${label}</td>
       <td style="padding:8px 12px;border:1px solid #e3e5ec;font-family:${FONT};font-size:14px;color:#212529;font-weight:bold">${value}</td></tr>`;
+  const techRows = list.map((tech) => {
+    const contact = tech.mobile ? tech.mobile : tech.phone ? `Ext. ${tech.phone}` : "Not available";
+    return row("Technician Name", h(tech.name))
+      + row("Contact Number", tech.mobile ? `<a href="tel:+91${h(tech.mobile)}" style="color:#041353">${h(contact)}</a>` : h(contact));
+  }).join("");
+  const many = list.length > 1;
   notify({
     to: jc.email,
     subject: `Technician Assigned – ${jc.arn}`,
     html: layout(`
       ${p(`Dear ${h(jc.firstName)},`)}
       ${p("Greetings!")}
-      ${p("This is to inform you that a technician has been assigned to attend to your job card application.")}
+      ${p(many
+        ? "This is to inform you that technicians have been assigned to attend to your job card application."
+        : "This is to inform you that a technician has been assigned to attend to your job card application.")}
       ${arnBox(jc.arn)}
-      ${p("<strong>Technician Details:</strong>", "margin:0 0 8px")}
+      ${p(`<strong>Technician Details:</strong>`, "margin:0 0 8px")}
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 18px">
-        ${row("Technician Name", h(tech.name))}
-        ${row("Contact Number", tech.mobile ? `<a href="tel:+91${h(tech.mobile)}" style="color:#041353">${h(contact)}</a>` : h(contact))}
-        ${row("Staff Type", h(staff))}
+        ${techRows}
       </table>
       ${p("The assigned technician is expected to visit your location shortly to attend to the reported service request. You are requested to kindly get in touch with the assigned technician, if required, to coordinate and confirm your availability at the location for the scheduled visit.")}
       ${helpAndSignOff()}`),

@@ -76,8 +76,7 @@ function renderJob(note) {
     ["Room / Lab No.", dash(j.roomNumber)],
     j.inCharge && ["Faculty / In-Charge", esc(j.inCharge)],
     ["School / Department", dash(j.department)],
-    ["Assigned technician", `${dash(j.technician)}${j.technicianAmc ? ' <span class="pill pill-amc">AMC Staff</span>' : ""}`],
-    j.technicianAmc && ["AMC", esc(j.technicianAmc)],
+    [j.technician?.includes(",") ? "Assigned technicians" : "Assigned technician", dash(j.technician)],
     ["Issue", dash(j.description)],
   ].filter(Boolean).map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${v}</td></tr>`).join("");
 

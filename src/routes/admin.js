@@ -18,6 +18,7 @@ import { sameOriginOnly } from "../auth/session-auth.js";
 import { UPLOAD_DIR } from "./api.js";
 import { listMemos, createMemo, resetMemoYear } from "../memos.js";
 import { notifyAssigned } from "../mailer.js";
+import { techNamesSql, techniciansOfJob, techContact } from "../assignments.js";
 import crypto from "node:crypto";
 import { passcodeLookup, hashPasscode } from "../auth/technician-auth.js";
 import {
@@ -98,20 +99,36 @@ router.get("/", asyncRoute(async (req, res) => {
 
 // ---------- technicians ----------
 
+// Active technicians of a section for the assign pickers (parents first, each
+// followed by its children).
 async function techniciansFor(section) {
   const { rows } = await query(
-    "SELECT id, name, phone, amc_name FROM technician_accounts WHERE section = ? AND active = 1 ORDER BY name",
+    "SELECT id, name, phone, mobile, role, parent_id FROM technician_accounts WHERE section = ? AND active = 1 ORDER BY name",
     [section],
   );
-  return rows.map((t) => ({ id: t.id, name: t.name, phone: t.phone || null, amcName: t.amc_name }));
+  const list = rows.map((t) => ({
+    id: t.id, name: t.name, phone: t.phone || null, mobile: t.mobile || null,
+    role: t.role, parentId: t.parent_id,
+  }));
+  const ids = new Set(list.map((t) => t.id));
+  // A child whose parent is inactive is listed on its own (top level).
+  const isTop = (t) => t.role !== "CHILD" || !ids.has(t.parentId);
+  return list.filter(isTop).flatMap((p) => [p, ...list.filter((c) => !isTop(c) && c.parentId === p.id)]);
 }
 
-const techJson = (t) => ({
+const STAFF_TYPES = { IACS: "IACS Staff", AMC: "AMC Staff", AGENCY: "Agency Staff" };
+const ORG_LABEL = { AMC: "AMC", AGENCY: "Agency" };
+
+const techJson = (t, parents = new Map()) => ({
   id: t.id,
   name: t.name,
   section: t.section,
   staffType: t.staff_type,
-  amcName: t.amc_name,
+  staffLabel: STAFF_TYPES[t.staff_type] ?? t.staff_type,
+  orgName: t.amc_name,
+  role: t.role === "CHILD" ? "CHILD" : "PARENT",
+  parentId: t.parent_id,
+  parentName: t.parent_id ? parents.get(t.parent_id) ?? null : null,
   mobile: t.mobile,
   extension: t.phone || null,
   telegramLinked: Boolean(t.telegram_user_id),
@@ -133,23 +150,45 @@ function readTechnician(body) {
   const b = body ?? {};
   const data = {
     name: text(b.name, 256),
-    staffType: b.staffType === "AMC" ? "AMC" : b.staffType === "IACS" ? "IACS" : "",
-    amcName: text(b.amcName, 121),
+    staffType: Object.hasOwn(STAFF_TYPES, b.staffType) ? b.staffType : "",
+    orgName: text(b.orgName ?? b.amcName, 121),
+    role: b.role === "CHILD" ? "CHILD" : b.role === "PARENT" ? "PARENT" : "",
+    parentId: Number(b.parentId) || null,
     mobile: normalizeMobile(b.mobile),
     extension: text(b.extension, 17),
   };
   const errors = {};
   if (!data.name) errors.name = "Name of the technician is required.";
   else if (data.name.length > 255) errors.name = "Keep the name under 255 characters.";
-  if (!data.staffType) errors.staffType = "Choose IACS Staff or AMC Staff.";
-  if (data.staffType === "AMC" && !data.amcName) errors.amcName = "Enter the name of the AMC.";
-  else if (data.amcName.length > 120) errors.amcName = "Keep the AMC name under 120 characters.";
+  if (!data.staffType) errors.staffType = "Choose IACS Staff, AMC Staff or Agency Staff.";
+  const org = ORG_LABEL[data.staffType];
+  if (org && !data.orgName) errors.orgName = `Enter the name of the ${org}.`;
+  else if (data.orgName.length > 120) errors.orgName = `Keep the ${org ?? "AMC"} name under 120 characters.`;
+  if (!data.role) errors.role = "Choose Parent or Child technician.";
+  if (data.role === "CHILD" && !data.parentId) errors.parentId = "Choose the parent technician.";
   if (!text(b.mobile, 20)) errors.mobile = "Mobile number is required.";
   else if (!data.mobile) errors.mobile = "Enter a valid 10-digit mobile number.";
   if (data.extension && !/^\d{1,4}$/.test(data.extension)) errors.extension = "Enter a valid IACS extension number (up to 4 digits).";
-  if (data.staffType !== "AMC") data.amcName = "";
+  if (!org) data.orgName = "";
+  if (data.role !== "CHILD") data.parentId = null;
   if (Object.keys(errors).length) throw Object.assign(httpError(400, Object.values(errors)[0]), { errors });
   return data;
+}
+
+// A child's parent: an active parent technician of the same section.
+async function checkParent(parentId, section, selfId = 0) {
+  const { rows: [p] } = await query(
+    "SELECT id, role, section, active FROM technician_accounts WHERE id = ?", [parentId],
+  );
+  if (!p || !p.active || p.role === "CHILD" || p.section !== section || p.id === selfId) {
+    throw Object.assign(httpError(400, "Choose an active parent technician of this section."),
+      { errors: { parentId: "Choose an active parent technician of this section." } });
+  }
+}
+
+async function activeChildren(id) {
+  const { rows } = await query("SELECT name FROM technician_accounts WHERE parent_id = ? AND active = 1 ORDER BY name", [id]);
+  return rows.map((r) => r.name);
 }
 
 async function ensureMobileFree(mobile, exceptId = 0) {
@@ -163,8 +202,8 @@ async function ensureMobileFree(mobile, exceptId = 0) {
   }
 }
 
-// The account is only created/updated once the technician has shared their
-// mobile number with the Telegram bot, so job alerts can reach them.
+// A parent account is only created/updated once the technician has shared
+// their mobile number with the Telegram bot, so job alerts can reach them.
 async function requireTelegram(mobile) {
   const check = await findTelegramUser(mobile);
   if (!check.ok) {
@@ -173,16 +212,22 @@ async function requireTelegram(mobile) {
   return check.telegramUserId;
 }
 
+// A child doesn't need Telegram; if its number happens to be linked, keep it.
+async function optionalTelegram(mobile) {
+  const check = await findTelegramUser(mobile).catch(() => ({ ok: false }));
+  return check.ok ? check.telegramUserId : null;
+}
+
 // The five sections with how many technicians each has.
 router.get("/api/sections", asyncRoute(async (_req, res) => {
   const { rows } = await query(
-    `SELECT section, SUM(active = 1) AS active, SUM(active = 1 AND staff_type = 'AMC') AS amc
+    `SELECT section, SUM(active = 1) AS active, SUM(active = 1 AND role = 'CHILD') AS children
        FROM technician_accounts GROUP BY section`,
   );
   const by = new Map(rows.map((r) => [r.section, r]));
   res.json(SECTIONS.map((s) => ({
     value: s.value, label: s.label, icon: s.icon, extension: s.extension,
-    technicians: Number(by.get(s.value)?.active ?? 0), amcTechnicians: Number(by.get(s.value)?.amc ?? 0),
+    technicians: Number(by.get(s.value)?.active ?? 0), childTechnicians: Number(by.get(s.value)?.children ?? 0),
   })));
 }));
 
@@ -192,26 +237,34 @@ router.get("/api/sections/:section/technicians", asyncRoute(async (req, res) => 
     "SELECT * FROM technician_accounts WHERE section = ? ORDER BY active DESC, name",
     [req.params.section],
   );
-  res.json(rows.map(techJson));
+  const names = new Map(rows.map((r) => [r.id, r.name]));
+  // Parents first, each followed by its children.
+  const json = rows.map((r) => techJson(r, names));
+  const ids = new Set(json.map((t) => t.id));
+  const isTop = (t) => t.role !== "CHILD" || !ids.has(t.parentId);
+  res.json(json.filter(isTop).flatMap((p) => [p, ...json.filter((c) => !isTop(c) && c.parentId === p.id)]));
 }));
 
 router.post("/api/technicians", asyncRoute(async (req, res) => {
   const section = text(req.body?.section, 32);
   if (!SECTIONS.some((s) => s.value === section)) throw httpError(400, "Unknown section.");
   const t = readTechnician(req.body);
+  if (t.role === "CHILD") await checkParent(t.parentId, section);
   await ensureMobileFree(t.mobile);
-  const telegramUserId = await requireTelegram(t.mobile);
-  const code = await uniquePasscode();
+  // Parents: Telegram required and a passcode is made. Children: neither.
+  const parent = t.role === "PARENT";
+  const telegramUserId = parent ? await requireTelegram(t.mobile) : await optionalTelegram(t.mobile);
+  const code = parent ? await uniquePasscode() : null;
   const { insertId } = await query(
     `INSERT INTO technician_accounts
-       (name, staff_type, amc_name, mobile, telegram_user_id, phone, section, passcode_lookup, passcode_hash)
-     VALUES (?,?,?,?,?,?,?,?,?)`,
-    [t.name, t.staffType, t.amcName || null, t.mobile, telegramUserId, t.extension, section,
-      passcodeLookup(code), await hashPasscode(code)],
+       (name, staff_type, amc_name, mobile, telegram_user_id, phone, section, role, parent_id, passcode_lookup, passcode_hash)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, section, t.role, t.parentId,
+      code ? passcodeLookup(code) : null, code ? await hashPasscode(code) : null],
   );
-  const { rows: [row] } = await query("SELECT * FROM technician_accounts WHERE id = ?", [insertId]);
+  const row = await findTechnician(insertId);
   // The passcode is also sent to the technician on Telegram.
-  const passcodeSent = await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code));
+  const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
   res.status(201).json({ technician: techJson(row), passcode: code, passcodeSent });
 }));
 
@@ -224,22 +277,38 @@ async function findTechnician(id) {
 router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
   const current = await findTechnician(req.params.id);
   const t = readTechnician(req.body);
+  if (t.role === "CHILD") {
+    await checkParent(t.parentId, current.section, current.id);
+    const kids = await activeChildren(current.id);
+    if (kids.length) {
+      throw Object.assign(httpError(409, `${current.name} is the parent of ${kids.join(", ")}. Move or remove those child technicians first.`),
+        { errors: { role: "This technician has child technicians." } });
+    }
+  }
   await ensureMobileFree(t.mobile, current.id);
-  // Check Telegram again when the number changes (or was never checked).
-  const telegramUserId = t.mobile !== current.mobile || !current.telegram_user_id
-    ? await requireTelegram(t.mobile)
+  const parent = t.role === "PARENT";
+  // Parents: check Telegram again when the number changes (or was never checked).
+  const telegramUserId = !parent ? (t.mobile === current.mobile && current.telegram_user_id) || await optionalTelegram(t.mobile)
+    : t.mobile !== current.mobile || !current.telegram_user_id ? await requireTelegram(t.mobile)
     : current.telegram_user_id;
+  // Child -> parent: give a passcode. Parent -> child: remove it and sign out.
+  const code = parent && !current.passcode_hash ? await uniquePasscode() : null;
+  const passcodeSql = code ? ", passcode_lookup = ?, passcode_hash = ?" : !parent ? ", passcode_lookup = NULL, passcode_hash = NULL" : "";
   await query(
     `UPDATE technician_accounts
-        SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?
+        SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, role = ?, parent_id = ? ${passcodeSql}
       WHERE id = ?`,
-    [t.name, t.staffType, t.amcName || null, t.mobile, telegramUserId, t.extension, current.id],
+    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.role, t.parentId,
+      ...(code ? [passcodeLookup(code), await hashPasscode(code)] : []), current.id],
   );
-  res.json({ technician: techJson(await findTechnician(current.id)) });
+  if (!parent) await revokeAllTechnician(current.id);
+  const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
+  res.json({ technician: techJson(await findTechnician(current.id)), passcode: code, passcodeSent });
 }));
 
 router.post("/api/technicians/:id/reset-passcode", asyncRoute(async (req, res) => {
   const t = await findTechnician(req.params.id);
+  if (t.role === "CHILD") throw httpError(400, "Child technicians don't have a passcode; their jobs show in the parent technician's login.");
   const code = await uniquePasscode();
   await query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ? WHERE id = ?",
     [passcodeLookup(code), await hashPasscode(code), t.id]);
@@ -250,6 +319,10 @@ router.post("/api/technicians/:id/reset-passcode", asyncRoute(async (req, res) =
 
 router.post("/api/technicians/:id/reactivate", asyncRoute(async (req, res) => {
   const t = await findTechnician(req.params.id);
+  if (t.role === "CHILD" && t.parent_id) {
+    const p = await findTechnician(t.parent_id);
+    if (!p.active) throw httpError(409, `Reactivate the parent technician (${p.name}) first.`);
+  }
   await query("UPDATE technician_accounts SET active = 1 WHERE id = ?", [t.id]);
   res.json({ technician: techJson(await findTechnician(t.id)) });
 }));
@@ -258,16 +331,19 @@ router.post("/api/technicians/:id/reactivate", asyncRoute(async (req, res) => {
 // old job cards keep their technician.
 router.delete("/api/technicians/:id", asyncRoute(async (req, res) => {
   const t = await findTechnician(req.params.id);
+  const kids = await activeChildren(t.id);
+  if (kids.length) throw httpError(409, `${t.name} is the parent of ${kids.join(", ")}. Move or remove those child technicians first.`);
   const { rows: [use] } = await query(
-    `SELECT (SELECT COUNT(*) FROM job_cards WHERE technician_id = ?) AS jobs,
-            (SELECT COUNT(*) FROM preventive_services WHERE technician_id = ?) AS services`,
-    [t.id, t.id],
+    `SELECT (SELECT COUNT(*) FROM job_card_technicians WHERE technician_id = ?) + (SELECT COUNT(*) FROM job_cards WHERE technician_id = ?) AS jobs,
+            (SELECT COUNT(*) FROM preventive_services WHERE technician_id = ?) AS services,
+            (SELECT COUNT(*) FROM technician_accounts WHERE parent_id = ?) AS children`,
+    [t.id, t.id, t.id, t.id],
   );
   await revokeAllTechnician(t.id);
-  if (Number(use.jobs) || Number(use.services)) {
+  if (Number(use.jobs) || Number(use.services) || Number(use.children)) {
     await query("UPDATE technician_accounts SET active = 0 WHERE id = ?", [t.id]);
     return res.json({ deleted: false, deactivated: true,
-      message: `${t.name} has ${use.jobs} job card(s) and ${use.services} preventive service(s), so the account was deactivated instead of deleted. They can no longer sign in.` });
+      message: `${t.name} has job history (or had child technicians), so the account was deactivated instead of deleted.${t.role === "CHILD" ? "" : " They can no longer sign in."}` });
   }
   await query("DELETE FROM technician_sessions WHERE technician_id = ?", [t.id]);
   await query("DELETE FROM technician_accounts WHERE id = ?", [t.id]);
@@ -312,8 +388,8 @@ router.get("/api/job-cards", asyncRoute(async (req, res) => {
   const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM job_cards jc ${whereSql}`, args);
   const { rows } = await query(
     `SELECT jc.arn, jc.created_at, jc.first_name, jc.last_name, jc.department, jc.section,
-            jc.crew_serial_number, jc.status, jc.technician_id, jc.assigned_at, COALESCE(t.name, jc.technician_name) AS technician
-       FROM job_cards jc LEFT JOIN technician_accounts t ON t.id = jc.technician_id
+            jc.crew_serial_number, jc.status, jc.technician_id, jc.assigned_at, ${techNamesSql()} AS technician
+       FROM job_cards jc
        ${whereSql}
       ORDER BY jc.created_at DESC
       LIMIT ? OFFSET ?`,
@@ -335,26 +411,24 @@ router.get("/api/job-cards", asyncRoute(async (req, res) => {
 // Printable job card (with the Materials Issued Sheet), once a technician is assigned.
 router.get("/api/job-cards/:arn/jobcard.pdf", asyncRoute(async (req, res) => {
   const { rows: [jc] } = await query(
-    `SELECT jc.*, COALESCE(t.name, jc.technician_name) AS tech_name, COALESCE(t.phone, jc.technician_phone) AS tech_phone, IF(t.id IS NULL, jc.technician_amc_name, t.amc_name) AS tech_amc,
+    `SELECT jc.*,
             a.in_charge AS ac_in_charge, a.room_number AS ac_room_number, a.brand AS ac_brand, a.amc AS ac_amc,
             a.amc_work_order_no AS ac_amc_work_order_no, a.amc_start_date AS ac_amc_start_date, a.amc_end_date AS ac_amc_end_date
        FROM job_cards jc
-       LEFT JOIN technician_accounts t ON t.id = jc.technician_id
        LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
       WHERE jc.arn = ?`,
     [arnFromParam(req.params.arn)],
   );
   if (!jc) throw httpError(404, "Job card not found.");
   if (!jc.assigned_at) throw httpError(409, "Assign a technician first; the job card PDF is available after that.");
+  jc.techs = await techniciansOfJob(jc.id);
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="jobcard-${jc.arn.replaceAll("/", "-")}.pdf"` });
   jobCardPdf(jc).pipe(res);
 }));
 
 router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
   const { rows } = await query(
-    `SELECT jc.*, COALESCE(t.name, jc.technician_name) AS tech_name, COALESCE(t.phone, jc.technician_phone) AS tech_phone, IF(t.id IS NULL, jc.technician_amc_name, t.amc_name) AS tech_amc
-       FROM job_cards jc LEFT JOIN technician_accounts t ON t.id = jc.technician_id
-      WHERE jc.arn = ?`,
+    "SELECT jc.* FROM job_cards jc WHERE jc.arn = ?",
     [arnFromParam(req.params.arn)],
   );
   const jc = rows[0];
@@ -363,6 +437,7 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
     "SELECT id, original_name, mime_type, size_bytes, kind, uploaded_at FROM job_card_attachments WHERE job_card_id = ? ORDER BY id",
     [jc.id],
   );
+  const assigned = await techniciansOfJob(jc.id);
   res.json({
     arn: jc.arn,
     status: jc.status,
@@ -380,10 +455,10 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
     detailsCorrect: jc.details_correct === null ? null : Boolean(jc.details_correct),
     description: jc.description,
     submittedOn: fmt(jc.created_at),
-    technicianId: jc.technician_id,
-    technician: jc.tech_name,
-    technicianPhone: jc.tech_phone,
-    technicianAmc: jc.tech_amc,
+    // Assigned technicians (old rows without the link table: the saved name).
+    assigned: assigned.length
+      ? assigned.map((t) => ({ id: t.id, name: t.name, contact: techContact(t), child: t.role === "CHILD" }))
+      : jc.technician_name ? [{ id: jc.technician_id, name: jc.technician_name, contact: jc.technician_phone ? `Ext. ${jc.technician_phone}` : null }] : [],
     assignedAt: fmt(jc.assigned_at),
     materials: jc.materials_issued,
     materialIssuedAt: fmt(jc.material_issued_at),
@@ -399,12 +474,15 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
   });
 }));
 
+// Assign one or more technicians (body.technicianIds; technicianId also
+// accepted). A child technician brings its parent along.
 router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
   const arn = arnFromParam(req.params.arn);
-  const technicianId = Number(req.body?.technicianId);
-  if (!Number.isInteger(technicianId) || technicianId < 1) throw httpError(400, "Choose a technician.");
+  const raw = Array.isArray(req.body?.technicianIds) ? req.body.technicianIds : [req.body?.technicianId];
+  const wanted = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 20);
+  if (!wanted.length) throw httpError(400, "Choose at least one technician.");
 
-  const { result, jc, tech, previous } = await withTransaction(async (tx) => {
+  const { result, jc, techs, added, removed } = await withTransaction(async (tx) => {
     const { rows: [jc] } = await tx.query(
       `SELECT jc.id, jc.arn, jc.section, jc.status, jc.technician_id, jc.first_name, jc.last_name, jc.contact_number,
               jc.email, jc.department, jc.crew_serial_number, jc.description, jc.lab_in_charge,
@@ -415,32 +493,55 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     );
     if (!jc) throw httpError(404, "Job card not found.");
     if (jc.status === STATUS.CLOSED) throw httpError(409, "This job card is already closed.");
-    const { rows: [tech] } = await tx.query(
-      "SELECT id, name, phone, mobile, amc_name, section, telegram_user_id FROM technician_accounts WHERE id = ? AND active = 1",
-      [technicianId],
-    );
-    if (!tech) throw httpError(400, "That technician is not available.");
-    if (tech.section !== jc.section) throw httpError(400, "That technician works in a different section.");
 
+    const load = async (ids) => (await tx.query(
+      `SELECT id, name, phone, mobile, amc_name, section, role, parent_id, telegram_user_id
+         FROM technician_accounts WHERE id IN (${ids.map(() => "?").join(",")}) AND active = 1`, ids,
+    )).rows;
+    let techs = await load(wanted);
+    if (techs.length !== wanted.length) throw httpError(400, "One of those technicians is not available.");
+    // Add the parents of chosen children.
+    const parents = [...new Set(techs.filter((t) => t.role === "CHILD" && t.parent_id && !wanted.includes(t.parent_id)).map((t) => t.parent_id))];
+    if (parents.length) techs = [...techs, ...await load(parents)];
+    if (techs.some((t) => t.section !== jc.section)) throw httpError(400, "Choose technicians of this job card's section.");
+    // Order: parents first (each followed by its children), as on the form.
+    const top = techs.filter((t) => t.role !== "CHILD" || !techs.some((p) => p.id === t.parent_id));
+    techs = top.flatMap((p) => [p, ...techs.filter((c) => c.role === "CHILD" && c.parent_id === p.id)]);
+
+    const before = await techniciansOfJob(jc.id, (sql, a) => tx.query(sql, a));
+    const beforeIds = new Set(before.map((t) => t.id));
+    if (!before.length && jc.technician_id) beforeIds.add(jc.technician_id);
+    const nowIds = new Set(techs.map((t) => t.id));
+
+    await tx.query("DELETE FROM job_card_technicians WHERE job_card_id = ?", [jc.id]);
+    for (const [i, t] of techs.entries()) {
+      await tx.query("INSERT INTO job_card_technicians (job_card_id, technician_id, sort_order) VALUES (?,?,?)", [jc.id, t.id, i]);
+    }
     // A newly assigned job moves to TECHNICIAN ASSIGNED; a job already further
     // along (e.g. material issued) keeps its status when reassigned.
+    const lead = techs[0];
     const nextStatus = jc.status === STATUS.SUBMITTED ? STATUS.TECHNICIAN_ASSIGNED : jc.status;
     await tx.query(
       `UPDATE job_cards
           SET technician_id = ?, technician_name = ?, technician_phone = ?, technician_amc_name = ?, assigned_at = UTC_TIMESTAMP(3),
               status = ?, updated_at = UTC_TIMESTAMP(3)
         WHERE id = ?`,
-      [tech.id, tech.name, tech.phone, tech.amc_name, nextStatus, jc.id],
+      [lead.id, techs.map((t) => t.name).join(", ").slice(0, 255), lead.phone, lead.amc_name, nextStatus, jc.id],
     );
-    const { rows: [previous] } = jc.technician_id && jc.technician_id !== tech.id
-      ? await tx.query("SELECT telegram_user_id FROM technician_accounts WHERE id = ?", [jc.technician_id])
+    const removedIds = [...beforeIds].filter((id) => !nowIds.has(id));
+    const { rows: removed } = removedIds.length
+      ? await tx.query(`SELECT telegram_user_id FROM technician_accounts WHERE id IN (${removedIds.map(() => "?").join(",")})`, removedIds)
       : { rows: [] };
-    return { result: { status: nextStatus, technician: tech.name }, jc, tech, previous };
+    return {
+      result: { status: nextStatus, technicians: techs.map((t) => t.name) },
+      jc, techs, added: techs.filter((t) => !beforeIds.has(t.id)), removed,
+    };
   });
 
-  // Telegram alerts (after the change is saved; a failed message doesn't undo it).
-  const sameTech = jc.technician_id === tech.id;
-  const telegramAlert = await sendTechnicianAlert(tech.telegram_user_id, jobAssignedText({
+  // Telegram alerts to newly added technicians (after the change is saved; a
+  // failed message doesn't undo it). Children usually have no Telegram: their
+  // parent is on the job card too and gets the alert.
+  const text = jobAssignedText({
     arn: jc.arn,
     sectionLabel: sectionLabel(jc.section),
     indentor: `${jc.first_name} ${jc.last_name}`,
@@ -450,14 +551,21 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     roomNumber: jc.room_number,
     inCharge: jc.lab_in_charge,
     description: jc.description,
-  }, { reassigned: Boolean(jc.technician_id) && !sameTech }));
-  if (previous?.telegram_user_id) await sendTechnicianAlert(previous.telegram_user_id, jobRemovedText(jc.arn));
-  // Email the indentor who the technician is.
-  notifyAssigned(
-    { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name, section: jc.section, description: jc.description },
-    { name: tech.name, mobile: tech.mobile, phone: tech.phone, amcName: tech.amc_name },
-  );
-  res.json({ ...result, telegramAlert });
+    team: techs.map((t) => t.name),
+  }, { reassigned: Boolean(jc.technician_id) });
+  const telegramAlerts = [];
+  for (const t of added) {
+    telegramAlerts.push({ name: t.name, child: t.role === "CHILD", status: await sendTechnicianAlert(t.telegram_user_id, text) });
+  }
+  for (const r of removed) if (r.telegram_user_id) await sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn));
+  // Email the indentor who the technicians are (only when the team changed).
+  if (added.length || removed.length) {
+    notifyAssigned(
+      { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name, section: jc.section, description: jc.description },
+      techs.map((t) => ({ name: t.name, mobile: t.mobile, phone: t.phone })),
+    );
+  }
+  res.json({ ...result, telegramAlerts });
 }));
 
 // ---------- protected files ----------
@@ -701,10 +809,34 @@ router.get("/api/technicians", asyncRoute(async (req, res) => {
 }));
 
 // ACs under AMC, with the service types already raised this year.
+// Filters for the preventive service lists: ps = 1..4 (service), psStatus =
+// none (not raised) | open (raised, not completed) | done (completed).
+function psFilters(req) {
+  const ps = [1, 2, 3, 4].includes(Number(req.query.ps)) ? Number(req.query.ps) : null;
+  const status = ["none", "open", "done"].includes(req.query.psStatus) ? req.query.psStatus : null;
+  return { ps, status };
+}
+
+// SQL for "this AC's PS<type> is <status>" (matches the badge colours: a type
+// counts as completed if any of its records is completed).
+function acPsCondition(type, status) {
+  const has = `EXISTS (SELECT 1 FROM preventive_services x WHERE x.crew_serial_number = a.crew_serial_number AND x.service_type = ${type}`;
+  const raised = `${has})`;
+  const completed = `${has} AND x.status = '${PS_STATUS.CLOSED}')`;
+  if (status === "none") return `NOT ${raised}`;
+  if (status === "open") return `(${raised} AND NOT ${completed})`;
+  if (status === "done") return completed;
+  return raised; // a service picked without a status: raised (pending or completed)
+}
+
 router.get("/api/preventive/acs", asyncRoute(async (req, res) => {
   const { sql, args } = acSearch(text(req.query.q), "a.");
   const page = pageOf(req);
-  const amcSql = `WHERE a.amc = 'Yes' ${sql}`;
+  const f = psFilters(req);
+  // No service picked: the status applies to any of PS1-PS4.
+  const psSql = f.ps ? `AND ${acPsCondition(f.ps, f.status)}`
+    : f.status ? `AND (${[1, 2, 3, 4].map((t) => acPsCondition(t, f.status)).join(" OR ")})` : "";
+  const amcSql = `WHERE a.amc = 'Yes' ${sql} ${psSql}`;
   const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM ac_units a ${amcSql}`, args);
   const { rows } = await query(
     `SELECT a.sr_no, a.crew_serial_number, a.brand, a.capacity_tr, a.room_number, a.in_charge, a.school,
@@ -744,7 +876,9 @@ router.post("/api/preventive/services", asyncRoute(async (req, res) => {
     if (!ac) throw httpError(404, "AC not found.");
     if (ac.amc !== "Yes") throw httpError(400, "This AC is not under AMC.");
     const { rows: [tech] } = await tx.query(
-      "SELECT id, name, phone, amc_name, section, telegram_user_id FROM technician_accounts WHERE id = ? AND active = 1", [technicianId],
+      `SELECT t.id, t.name, t.phone, t.amc_name, t.section, t.role, t.telegram_user_id, p.telegram_user_id AS parent_telegram
+         FROM technician_accounts t LEFT JOIN technician_accounts p ON p.id = t.parent_id AND t.role = 'CHILD'
+        WHERE t.id = ? AND t.active = 1`, [technicianId],
     );
     if (!tech || tech.section !== "AC_REFRIGERATION") {
       throw Object.assign(httpError(400, "Choose an AC & Refrigeration technician."), { errors: { technicianId: "Choose an AC & Refrigeration technician." } });
@@ -766,17 +900,30 @@ router.post("/api/preventive/services", asyncRoute(async (req, res) => {
     );
     return { ref: newRef, ac, tech };
   });
-  const telegramAlert = await sendTechnicianAlert(tech.telegram_user_id, serviceAssignedText({
+  const msg = serviceAssignedText({
     ref, serviceType: `Preventive Service ${serviceType}`, crewSerialNumber: ac.crew_serial_number,
     roomNumber: ac.room_number, school: ac.school, requestedBy: admin.name,
-  }));
+    technician: tech.role === "CHILD" ? tech.name : null,
+  });
+  // A child technician's work shows in the parent's login, so the parent is alerted.
+  let telegramAlert = await sendTechnicianAlert(tech.telegram_user_id, msg);
+  if (tech.role === "CHILD" && tech.parent_telegram) {
+    const toParent = await sendTechnicianAlert(tech.parent_telegram, msg);
+    if (telegramAlert !== "sent") telegramAlert = toParent;
+  }
   res.status(201).json({ ref, telegramAlert });
 }));
 
 router.get("/api/preventive/services", asyncRoute(async (req, res) => {
   const q = text(req.query.q);
-  const where = q ? "WHERE (ps.ref LIKE ? OR ps.crew_serial_number LIKE ? OR ps.crew_serial_number = ?)" : "";
-  const args = q ? [likeArg(q), likeArg(q), normalizeCrewSerial(q)] : [];
+  const f = psFilters(req);
+  const conds = [];
+  const args = [];
+  if (q) { conds.push("(ps.ref LIKE ? OR ps.crew_serial_number LIKE ? OR ps.crew_serial_number = ?)"); args.push(likeArg(q), likeArg(q), normalizeCrewSerial(q)); }
+  if (f.ps) { conds.push("ps.service_type = ?"); args.push(f.ps); }
+  if (f.status === "open") conds.push(`ps.status <> '${PS_STATUS.CLOSED}'`);
+  if (f.status === "done") conds.push(`ps.status = '${PS_STATUS.CLOSED}'`);
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
   const page = pageOf(req);
   const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM preventive_services ps ${where}`, args);
   const { rows } = await query(

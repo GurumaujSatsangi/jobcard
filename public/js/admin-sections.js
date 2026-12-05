@@ -1,7 +1,8 @@
 // Admin: the five sections and their technicians (add, edit, reset passcode,
-// delete/deactivate). A technician is only saved once they have shared their
-// mobile number with the Telegram bot (so job alerts reach them); otherwise
-// the admin can retry after 120 s.
+// delete/deactivate). A parent technician is only saved once they have shared
+// their mobile number with the Telegram bot (so job alerts reach them);
+// otherwise the admin can retry after 120 s. Child technicians work under a
+// parent: no passcode, no Telegram, and their jobs show in the parent's login.
 const $ = (id) => document.getElementById(id);
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -48,7 +49,7 @@ async function loadSections() {
       <article class="section-tile">
         <h4><i class="bi bi-${esc(s.icon)}" aria-hidden="true"></i> <span>${esc(s.label)}</span></h4>
         <div class="small text-muted-2">Help desk Ext. ${esc(s.extension)}</div>
-        <div class="small">${s.technicians} technician${s.technicians === 1 ? "" : "s"}${s.amcTechnicians ? ` · ${s.amcTechnicians} AMC` : ""}</div>
+        <div class="small">${s.technicians} technician${s.technicians === 1 ? "" : "s"}${s.childTechnicians ? ` · ${s.childTechnicians} child` : ""}</div>
         <button type="button" class="btn btn-outline theme-primary btn-sm" data-section="${esc(s.value)}"><i class="bi bi-people" aria-hidden="true"></i> Manage technicians</button>
       </article>`).join("");
   } catch (err) {
@@ -79,20 +80,19 @@ async function loadTechs() {
     state.techs = await api(`/admin/api/sections/${encodeURIComponent(state.section.value)}/technicians`);
     $("techMsg").innerHTML = state.techs.length ? "" : '<div class="list-msg">No technicians in this section yet.</div>';
     $("techRows").innerHTML = state.techs.map((t) => `
-      <tr class="${t.active ? "" : "is-inactive"}">
+      <tr class="${t.active ? "" : "is-inactive"} ${t.role === "CHILD" ? "is-child" : ""}">
         <td>
-          <strong>${esc(t.name)}</strong>
-          ${t.staffType === "AMC" ? '<span class="pill pill-amc">AMC Staff</span>' : '<span class="pill">IACS Staff</span>'}
+          ${t.role === "CHILD" ? '<span class="tree-mark" aria-hidden="true">↳</span>' : ""}<strong>${esc(t.name)}</strong>
           ${t.active ? "" : '<span class="pill pill-muted">Inactive</span>'}
-          ${t.amcName ? `<div class="small">AMC: ${esc(t.amcName)}</div>` : ""}
+          <div class="small text-muted-2">${t.role === "CHILD" ? `Child of ${esc(t.parentName ?? "—")}` : "Parent technician"}${t.orgName ? ` · ${t.staffType === "AGENCY" ? "Agency" : "AMC"}: ${esc(t.orgName)}` : ""}</div>
         </td>
-        <td class="text-nowrap">${dash(t.mobile)}${t.mobile && !t.telegramLinked ? '<div class="small text-danger">Telegram not linked: no job alerts</div>' : ""}</td>
+        <td class="text-nowrap">${dash(t.mobile)}${t.role !== "CHILD" && t.mobile && !t.telegramLinked ? '<div class="small text-danger">Telegram not linked: no job alerts</div>' : ""}</td>
         <td class="text-nowrap">${dash(t.extension)}</td>
         <td class="text-end">
           <span class="row-actions">
             ${t.active ? `
               <button type="button" class="btn btn-outline theme-primary btn-sm" data-edit="${t.id}">Edit</button>
-              <button type="button" class="btn btn-subtle theme-secondary btn-sm" data-reset="${t.id}">Reset passcode</button>
+              ${t.role === "CHILD" ? "" : `<button type="button" class="btn btn-subtle theme-secondary btn-sm" data-reset="${t.id}">Reset passcode</button>`}
               <button type="button" class="btn btn-subtle theme-danger btn-sm" data-delete="${t.id}"><i class="bi bi-trash" aria-hidden="true"></i> Delete</button>`
               : `<button type="button" class="btn btn-outline theme-primary btn-sm" data-reactivate="${t.id}">Reactivate</button>`}
           </span>
@@ -131,7 +131,7 @@ $("techRows").addEventListener("click", async (e) => {
       $("techNote").innerHTML = flash("ok", esc(r.message));
     } else if (btn.dataset.reactivate) {
       await api(`/admin/api/technicians/${id}/reactivate`, { method: "POST" });
-      $("techNote").innerHTML = flash("ok", `${esc(t.name)} can sign in again with their existing passcode.`);
+      $("techNote").innerHTML = flash("ok", t.role === "CHILD" ? `${esc(t.name)} is active again.` : `${esc(t.name)} can sign in again with their existing passcode.`);
     }
     await loadTechs();
   } catch (err) {
@@ -141,12 +141,36 @@ $("techRows").addEventListener("click", async (e) => {
 
 /* ---------- add / edit form ---------- */
 
-function syncAmc() {
-  const amc = form.staffType.value === "AMC";
-  $("amcField").hidden = !amc;
-  $("tAmc").required = amc;
+// AMC / Agency staff: ask for the AMC's or agency's name.
+const ORG = { AMC: "AMC", AGENCY: "Agency" };
+function syncOrg() {
+  const org = ORG[form.staffType.value];
+  $("orgField").hidden = !org;
+  $("tOrg").required = Boolean(org);
+  $("tOrgLabel").textContent = `Name of the ${org ?? "AMC"}`;
 }
-form.addEventListener("change", (e) => { if (e.target.name === "staffType") syncAmc(); });
+// Child: choose the parent; no Telegram steps. Parent: Telegram steps.
+function syncRole() {
+  const role = form.role.value;
+  const child = role === "CHILD";
+  $("parentField").hidden = !child;
+  $("tParent").required = child;
+  $("tgSteps").hidden = role !== "PARENT";
+  $("tMobileHint").textContent = child
+    ? "Shown to the indentor as the technician's contact."
+    : "Must be the number the technician uses on Telegram.";
+}
+function fillParents(selected) {
+  const self = state.editing?.id;
+  const parents = state.techs.filter((t) => t.active && t.role !== "CHILD" && t.id !== self);
+  $("tParent").innerHTML = parents.length
+    ? `<option value="">Choose the parent technician…</option>${parents.map((p) => `<option value="${p.id}" ${p.id === selected ? "selected" : ""}>${esc(p.name)}</option>`).join("")}`
+    : '<option value="">No parent technicians in this section yet</option>';
+}
+form.addEventListener("change", (e) => {
+  if (e.target.name === "staffType") syncOrg();
+  if (e.target.name === "role") syncRole();
+});
 
 function clearErrors() {
   form.querySelector("[data-form-error]").hidden = true;
@@ -173,17 +197,19 @@ function openForm(tech = null) {
   stopCountdown();
   $("telegramBlock").hidden = true;
   $("techFormTitle").textContent = tech ? `Edit ${tech.name}` : "Add technician";
-  $("techFormSub").textContent = tech
-    ? `${state.section.label}. A new mobile number must first be shared with the Telegram bot.`
-    : `${state.section.label}. The technician must first share this mobile number with the Telegram bot; job alerts are sent there.`;
+  $("techFormSub").textContent = `${state.section.label}. A parent technician must first share their mobile number with the Telegram bot (job alerts are sent there); a child technician doesn't need to.`;
   if (tech) {
     $("tName").value = tech.name;
-    form.querySelector(`[name="staffType"][value="${tech.staffType}"]`).checked = true;
-    $("tAmc").value = tech.amcName ?? "";
+    const type = form.querySelector(`[name="staffType"][value="${tech.staffType}"]`);
+    if (type) type.checked = true;
+    $("tOrg").value = tech.orgName ?? "";
+    form.querySelector(`[name="role"][value="${tech.role}"]`).checked = true;
     $("tMobile").value = tech.mobile ?? "";
     $("tExt").value = tech.extension ?? "";
   }
-  syncAmc();
+  fillParents(tech?.parentId ?? null);
+  syncOrg();
+  syncRole();
   $("techSubmit").textContent = tech ? "Save changes" : "Submit";
   show("techForm");
   setTimeout(() => $("tName").focus(), 50);
@@ -225,14 +251,18 @@ form.addEventListener("submit", async (e) => {
   const body = {
     name: $("tName").value.trim(),
     staffType: form.staffType.value,
-    amcName: $("tAmc").value.trim(),
+    orgName: $("tOrg").value.trim(),
+    role: form.role.value,
+    parentId: Number($("tParent").value) || null,
     mobile: $("tMobile").value.trim(),
     extension: $("tExt").value.trim(),
   };
   const errors = {};
   if (!body.name) errors.name = "Name of the technician is required.";
-  if (!body.staffType) errors.staffType = "Choose IACS Staff or AMC Staff.";
-  if (body.staffType === "AMC" && !body.amcName) errors.amcName = "Enter the name of the AMC.";
+  if (!body.role) errors.role = "Choose Parent or Child technician.";
+  if (body.role === "CHILD" && !body.parentId) errors.parentId = "Choose the parent technician.";
+  if (!body.staffType) errors.staffType = "Choose IACS Staff, AMC Staff or Agency Staff.";
+  if (ORG[body.staffType] && !body.orgName) errors.orgName = `Enter the name of the ${ORG[body.staffType]}.`;
   const digits = body.mobile.replace(/\D/g, "");
   if (!body.mobile) errors.mobile = "Mobile number is required.";
   else if (!/^[6-9]\d{9}$/.test(digits.length > 10 && /^(91|0)/.test(digits) ? digits.slice(-10) : digits)) errors.mobile = "Enter a valid 10-digit mobile number.";
@@ -241,7 +271,7 @@ form.addEventListener("submit", async (e) => {
   const btn = $("techSubmit");
   const label = btn.textContent;
   btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-sm" aria-hidden="true"></span> Checking Telegram…';
+  btn.innerHTML = `<span class="spinner-border spinner-sm" aria-hidden="true"></span> ${body.role === "PARENT" ? "Checking Telegram…" : "Saving…"}`;
   $("telegramRetry").disabled = true;
   try {
     const editing = state.editing;
@@ -249,9 +279,11 @@ form.addEventListener("submit", async (e) => {
       ? await api(`/admin/api/technicians/${editing.id}`, { method: "PUT", body })
       : await api("/admin/api/technicians", { method: "POST", body: { ...body, section: state.section.value } });
     stopCountdown();
-    $("techNote").innerHTML = editing
-      ? flash("ok", `${esc(r.technician.name)} updated.`)
-      : passcodeNote(r.technician.name, r.passcode, "Technician account created.", r.passcodeSent);
+    // Parents get a passcode (new, or when a child becomes a parent); children don't.
+    $("techNote").innerHTML = r.passcode
+      ? passcodeNote(r.technician.name, r.passcode, editing ? `${r.technician.name} is now a parent technician.` : "Technician account created.", r.passcodeSent)
+      : flash("ok", editing ? `${esc(r.technician.name)} updated.`
+        : `Child technician <strong>${esc(r.technician.name)}</strong> added. Their jobs show in the parent technician's login; no passcode is needed.`);
     show("techs");
     await loadTechs();
   } catch (err) {

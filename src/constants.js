@@ -26,9 +26,9 @@ export const PS_STATUS = { ASSIGNED: "ASSIGNED", CLOSED: "CLOSED" };
 
 export const OFFICIAL_EMAIL_DOMAIN = "iacs.res.in";
 
-// Indentor emails (job card form, status search by email). Set to true to
-// accept only @iacs.res.in addresses again; for now any valid email is allowed.
-export const REQUIRE_OFFICIAL_EMAIL = false;
+// Indentor emails (job card form, status search by email): only official
+// @iacs.res.in addresses are accepted. Set to false to allow any valid email.
+export const REQUIRE_OFFICIAL_EMAIL = true;
 
 export function isAllowedEmail(email) {
   const e = String(email ?? "").trim().toLowerCase();
@@ -88,3 +88,9 @@ export const arnPath = (arn) => encodeURIComponent(String(arn).replace(/\//g, "-
 
 // Sections whose job cards ask for the Room / Lab number.
 export const ROOM_SECTIONS = ["ELECTRICAL", "INTERCOM_EPABX"];
+
+// Videos on the home page. Add one per line, e.g.
+//   { title: "How to apply for a job card", youtubeId: "dQw4w9WgXcQ" },
+// (the part after "v=" in a YouTube link). Until there are videos, the
+// home page shows "coming soon" placeholders.
+export const VIDEOS = [];

@@ -10,7 +10,7 @@ import apiRouter, { UPLOAD_DIR } from "./routes/api.js";
 import technicianRouter from "./routes/technician.js";
 import adminRouter from "./routes/admin.js";
 import storeRouter from "./routes/store.js";
-import { SECTIONS, AC_ITEM_TYPES, HELPDESK, OFFICIAL_EMAIL_DOMAIN, REQUIRE_OFFICIAL_EMAIL } from "./constants.js";
+import { SECTIONS, AC_ITEM_TYPES, HELPDESK, OFFICIAL_EMAIL_DOMAIN, REQUIRE_OFFICIAL_EMAIL, VIDEOS } from "./constants.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -43,6 +43,7 @@ app.use("/vendor/bootstrap", express.static(path.resolve("node_modules/bootstrap
 app.use("/vendor/bootstrap-icons", express.static(path.resolve("node_modules/bootstrap-icons/font")));
 // QR code reader for "Scan QR" on the job card form.
 app.use("/vendor/jsqr", express.static(path.resolve("node_modules/jsqr/dist")));
+app.use("/vendor/driver", express.static(path.resolve("node_modules/driver.js/dist")));
 
 app.locals.SECTIONS = SECTIONS;
 app.locals.AC_ITEM_TYPES = AC_ITEM_TYPES;
@@ -50,8 +51,17 @@ app.locals.HELPDESK = HELPDESK;
 app.locals.OFFICIAL_EMAIL_DOMAIN = OFFICIAL_EMAIL_DOMAIN;
 app.locals.REQUIRE_OFFICIAL_EMAIL = REQUIRE_OFFICIAL_EMAIL;
 app.locals.year = new Date().getFullYear();
+app.locals.VIDEOS = VIDEOS;
 
-app.get("/", (_req, res) => res.render("index", { title: "Online Job Card Portal" }));
+// Home page (hero, statistics, videos, about). Old status links (/?arn=...)
+// from emails and printed job cards go to the dashboard, which opens the status.
+app.get("/", (req, res) => {
+  const arn = typeof req.query.arn === "string" ? req.query.arn : "";
+  if (/^[A-Za-z0-9/-]{4,32}$/.test(arn)) return res.redirect(`/dashboard?arn=${encodeURIComponent(arn)}`);
+  res.render("home", { title: "Online Job Card Portal" });
+});
+// New job card + check status.
+app.get("/dashboard", (_req, res) => res.render("dashboard", { title: "Online Job Card Portal" }));
 
 
 app.use("/api", apiRouter);

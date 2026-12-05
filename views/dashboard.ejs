@@ -1,0 +1,41 @@
+<%- include("partials/head") %>
+<%- include("partials/header") %>
+
+<main class="flex-grow-1 page">
+  <div class="container">
+    <div class="page-head page-head-tour">
+      <div>
+        <h1>Online Job Card Portal</h1>
+        <p>Apply for and track job cards for the AC &amp; Refrigeration, Glass Blowing, Electrical, Mechanical and Intercom / EPABX Sections.</p>
+      </div>
+      <button type="button" class="btn btn-subtle theme-secondary btn-sm" data-tour-start><i class="bi bi-signpost-split" aria-hidden="true"></i> Take a tour</button>
+    </div>
+
+    <div class="row g-5 mb-6">
+      <div class="col-12 md:col-6">
+        <section class="panel panel-body action-card" id="tourNewJob">
+          <h2><i class="bi bi-file-earmark-plus" aria-hidden="true"></i> New Job Card Application</h2>
+          <p>Apply for a new job card. You will get an Application Reference Number (ARN) to track it.</p>
+          <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#newJobCardDialog">Apply now</button>
+        </section>
+      </div>
+      <div class="col-12 md:col-6">
+        <section class="panel panel-body action-card" id="tourStatus">
+          <h2><i class="bi bi-search" aria-hidden="true"></i> Check Application Status</h2>
+          <p>Check the status of a job card you have already applied for, using its ARN.</p>
+          <button type="button" class="btn btn-outline theme-primary" data-bs-toggle="dialog" data-bs-target="#statusDialog">Check status</button>
+        </section>
+      </div>
+    </div>
+
+    <p class="text-muted-2 small mb-0"><% if (REQUIRE_OFFICIAL_EMAIL) { %>Use your official @<%= OFFICIAL_EMAIL_DOMAIN %> email when applying.<% } else { %>Updates are emailed to the address you give when applying.<% } %> Keep your ARN safe; you need it to check the status.</p>
+  </div>
+</main>
+
+<%- include("partials/status-dialog") %>
+<%- include("partials/new-job-card-dialog") %>
+<%- include("partials/crew-search-dialog") %>
+<%- include("partials/qr-scan-dialog") %>
+<%# QR code reader (global jsQR), loaded as a classic script. %>
+<script src="/vendor/jsqr/jsQR.js" defer></script>
+<%- include("partials/footer", { scripts: ["/js/tour.js"] }) %>

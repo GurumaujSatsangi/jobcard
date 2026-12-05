@@ -478,6 +478,43 @@ export async function initDb() {
          ADD COLUMN telegram_user_id BIGINT NULL AFTER mobile`,
     );
   }
+  // Parent / child technicians. A parent signs in (passcode) and has Telegram;
+  // a child has no passcode, and its jobs show in the parent's login.
+  if (!(await columnExists("technician_accounts", "role"))) {
+    await query(
+      `ALTER TABLE technician_accounts
+         ADD COLUMN role VARCHAR(8) NOT NULL DEFAULT 'PARENT' AFTER section,
+         ADD COLUMN parent_id INT UNSIGNED NULL AFTER role,
+         MODIFY passcode_lookup CHAR(64) NULL,
+         MODIFY passcode_hash VARCHAR(100) NULL,
+         ADD KEY technician_parent_idx (parent_id),
+         ADD CONSTRAINT technician_parent_fk FOREIGN KEY (parent_id) REFERENCES technician_accounts (id)`,
+    );
+  }
+  // A job card can have several technicians. job_cards.technician_id keeps the
+  // lead one; existing assignments are copied over once.
+  const { rows: [{ n: hasJct }] } = await query(
+    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'job_card_technicians'",
+  );
+  if (!Number(hasJct)) {
+    await query(
+      `CREATE TABLE job_card_technicians (
+         job_card_id    INT UNSIGNED NOT NULL,
+         technician_id  INT UNSIGNED NOT NULL,
+         sort_order     SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+         assigned_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+         PRIMARY KEY (job_card_id, technician_id),
+         KEY job_card_technicians_tech_idx (technician_id),
+         CONSTRAINT job_card_technicians_job_fk FOREIGN KEY (job_card_id) REFERENCES job_cards (id) ON DELETE CASCADE,
+         CONSTRAINT job_card_technicians_tech_fk FOREIGN KEY (technician_id) REFERENCES technician_accounts (id)
+       ) ${TABLE_OPTS}`,
+    );
+    await query(
+      `INSERT INTO job_card_technicians (job_card_id, technician_id, assigned_at)
+       SELECT id, technician_id, COALESCE(assigned_at, created_at) FROM job_cards WHERE technician_id IS NOT NULL`,
+    );
+  }
+
   // Non-AC job cards: Room / Lab number (Electrical, Intercom) and the
   // Faculty / Guide / Lab In-Charge (all sections except AC).
   if (!(await columnExists("job_cards", "lab_in_charge"))) {

@@ -56,6 +56,7 @@
         <dl class="job-facts">
           <% if (job.kind === "preventive") { %><div><dt>Service</dt><dd><%= job.serviceType %></dd></div><% } %>
           <div><dt>Assigned</dt><dd><%= job.assignedAt %></dd></div>
+          <% if (job.team) { %><div><dt>Technician<%= job.team.includes(",") ? "s" : "" %></dt><dd><%= job.team %></dd></div><% } %>
           <div><dt>Place</dt><dd><%= job.department %></dd></div>
           <% if (job.inCharge) { %><div><dt>In-charge</dt><dd><%= job.inCharge %></dd></div><% } %>
           <div><dt><%= job.kind === "preventive" ? "Requested by" : "Contact" %></dt><dd><%= job.indentor %>, Ext. <%= job.contact %></dd></div>

@@ -5,6 +5,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { query, withTransaction } from "../db.js";
+import { techNamesSql, visibleToTechSql } from "../assignments.js";
 import { IMAGE_MIME, checkReceiptPhoto, compressImage } from "../image-pipeline.js";
 import { STATUS, PS_STATUS, sectionLabel, normalizeCrewSerial, arnFromParam, arnPath } from "../constants.js";
 import {
@@ -93,18 +94,23 @@ router.post("/logout", async (req, res, next) => {
   }
 });
 
+// Preventive services of this technician or of their child technicians ([id, id]).
+// (Derived table so MySQL allows it inside an UPDATE of preventive_services.)
+const OWN_PS_SQL = "ps.technician_id IN (SELECT id FROM (SELECT id FROM technician_accounts WHERE id = ? OR parent_id = ?) own)";
+
 const fmt = (d) =>
   d ? new Date(d).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : null;
 
-// Open jobs assigned to this technician, in their own section only.
+// Open jobs assigned to this technician or to one of their child technicians,
+// in their own section only.
 async function openJobsFor(tech) {
   const { rows } = await query(
-    `SELECT arn, first_name, last_name, contact_number, department, crew_serial_number,
-            description, assigned_at
-       FROM job_cards
-      WHERE technician_id = ? AND section = ? AND status <> ? AND assigned_at IS NOT NULL
-      ORDER BY assigned_at ASC`,
-    [tech.id, tech.section, STATUS.CLOSED],
+    `SELECT jc.arn, jc.first_name, jc.last_name, jc.contact_number, jc.department, jc.crew_serial_number,
+            jc.description, jc.assigned_at, ${techNamesSql("jc")} AS team
+       FROM job_cards jc
+      WHERE ${visibleToTechSql("jc")} AND jc.section = ? AND jc.status <> ? AND jc.assigned_at IS NOT NULL
+      ORDER BY jc.assigned_at ASC`,
+    [tech.id, tech.id, tech.section, STATUS.CLOSED],
   );
   const jobs = rows.map((r) => ({
     kind: "job",
@@ -115,6 +121,7 @@ async function openJobsFor(tech) {
     department: r.department,
     crew: r.crew_serial_number,
     description: r.description,
+    team: r.team,
     assignedAt: fmt(r.assigned_at),
     sortAt: r.assigned_at,
   }));
@@ -122,10 +129,10 @@ async function openJobsFor(tech) {
   // Preventive services (AC section only), shown with a "Preventive Service" badge.
   const { rows: ps } = await query(
     `SELECT ps.ref, ps.service_type, ps.assigned_at, ps.requester_name, ps.requester_contact,
-            ps.crew_serial_number, a.room_number, a.school, a.in_charge
+            ps.crew_serial_number, a.room_number, a.school, a.in_charge, ps.technician_name
        FROM preventive_services ps JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
-      WHERE ps.technician_id = ? AND ps.status = ?`,
-    [tech.id, PS_STATUS.ASSIGNED],
+      WHERE ${OWN_PS_SQL} AND ps.status = ?`,
+    [tech.id, tech.id, PS_STATUS.ASSIGNED],
   );
   const services = ps.map((r) => ({
     kind: "preventive",
@@ -137,6 +144,7 @@ async function openJobsFor(tech) {
     department: [r.room_number, r.school].filter(Boolean).join(", "),
     inCharge: r.in_charge,
     crew: r.crew_serial_number,
+    team: r.technician_name,
     assignedAt: fmt(r.assigned_at),
     sortAt: r.assigned_at,
   }));
@@ -159,8 +167,8 @@ router.get("/api/service-history", requireTechnician, async (req, res, next) => 
     if (!ac) return res.status(404).json({ error: `No AC found for ${crew}.` });
     const { rows } = await query(
       `SELECT jc.arn, jc.description, jc.status, jc.materials_issued, jc.created_at, jc.assigned_at, jc.closed_at,
-              COALESCE(t.name, jc.technician_name) AS tech_name, COALESCE(t.phone, jc.technician_phone) AS tech_phone, IF(t.id IS NULL, jc.technician_amc_name, t.amc_name) AS tech_amc
-         FROM job_cards jc LEFT JOIN technician_accounts t ON t.id = jc.technician_id
+              ${techNamesSql("jc")} AS tech_name
+         FROM job_cards jc
         WHERE jc.crew_serial_number = ?
         ORDER BY jc.created_at DESC
         LIMIT 200`,
@@ -183,7 +191,7 @@ router.get("/api/service-history", requireTechnician, async (req, res, next) => 
         submittedOn: fmt(r.created_at),
         assignedOn: fmt(r.assigned_at),
         completedOn: fmt(r.closed_at),
-        technician: r.tech_name ? `${r.tech_name}${r.tech_phone ? ` (Ext. ${r.tech_phone})` : ""}${r.tech_amc ? ` · AMC Staff, ${r.tech_amc}` : ""}` : null,
+        technician: r.tech_name || null,
       })),
     });
   } catch (err) {
@@ -259,10 +267,10 @@ router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
       const closed = await withTransaction(async (tx) => {
         // Lock the job card, and only if it is this technician's open job.
         const { rows } = await tx.query(
-          `SELECT id FROM job_cards
-            WHERE arn = ? AND technician_id = ? AND section = ? AND status <> ? AND assigned_at IS NOT NULL
+          `SELECT jc.id FROM job_cards jc
+            WHERE jc.arn = ? AND ${visibleToTechSql("jc")} AND jc.section = ? AND jc.status <> ? AND jc.assigned_at IS NOT NULL
             FOR UPDATE`,
-          [arn, req.technician.id, req.technician.section, STATUS.CLOSED],
+          [arn, req.technician.id, req.technician.id, req.technician.section, STATUS.CLOSED],
         );
         if (!rows[0]) return false;
         await tx.query(
@@ -310,9 +318,9 @@ router.post("/preventive-services/:ref/receipt", requireTechnician, (req, res, n
         `UPDATE preventive_services
             SET status = ?, closed_at = UTC_TIMESTAMP(3),
                 receipt_original_name = ?, receipt_stored_name = ?, receipt_mime_type = ?, receipt_size_bytes = ?
-          WHERE ref = ? AND technician_id = ? AND status = ?`,
+          WHERE ref = ? AND ${OWN_PS_SQL.replaceAll("ps.", "")} AND status = ?`,
         [PS_STATUS.CLOSED, file.originalname, `receipts/${file.filename}`, file.mimetype, file.size,
-         ref, req.technician.id, PS_STATUS.ASSIGNED],
+         ref, req.technician.id, req.technician.id, PS_STATUS.ASSIGNED],
       );
       if (!rowCount) {
         await discard();
