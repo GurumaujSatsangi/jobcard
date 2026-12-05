@@ -10,7 +10,7 @@ import apiRouter, { UPLOAD_DIR } from "./routes/api.js";
 import technicianRouter from "./routes/technician.js";
 import adminRouter from "./routes/admin.js";
 import storeRouter from "./routes/store.js";
-import { SECTIONS, AC_ITEM_TYPES, HELPDESK, OFFICIAL_EMAIL_DOMAIN } from "./constants.js";
+import { SECTIONS, AC_ITEM_TYPES, HELPDESK, OFFICIAL_EMAIL_DOMAIN, REQUIRE_OFFICIAL_EMAIL } from "./constants.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -48,6 +48,7 @@ app.locals.SECTIONS = SECTIONS;
 app.locals.AC_ITEM_TYPES = AC_ITEM_TYPES;
 app.locals.HELPDESK = HELPDESK;
 app.locals.OFFICIAL_EMAIL_DOMAIN = OFFICIAL_EMAIL_DOMAIN;
+app.locals.REQUIRE_OFFICIAL_EMAIL = REQUIRE_OFFICIAL_EMAIL;
 app.locals.year = new Date().getFullYear();
 
 app.get("/", (_req, res) => res.render("index", { title: "Online Job Card Portal" }));

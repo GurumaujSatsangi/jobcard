@@ -62,7 +62,7 @@
       <div class="col-12 md:col-6">
         <h2 class="h5 mb-3">Help desk</h2>
         <p class="mb-2">For any query about the portal, write to <a href="mailto:<%= HELPDESK.email %>"><%= HELPDESK.email %></a> or call Extension <strong><%= HELPDESK.extension %></strong>.</p>
-        <p class="text-muted-2 small mb-0">Use your official @<%= OFFICIAL_EMAIL_DOMAIN %> email when applying. Keep your ARN safe; you need it to check the status.</p>
+        <p class="text-muted-2 small mb-0"><% if (REQUIRE_OFFICIAL_EMAIL) { %>Use your official @<%= OFFICIAL_EMAIL_DOMAIN %> email when applying.<% } else { %>Updates are emailed to the address you give when applying.<% } %> Keep your ARN safe; you need it to check the status.</p>
       </div>
     </div>
   </div>

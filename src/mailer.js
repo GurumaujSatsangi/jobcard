@@ -16,7 +16,6 @@
 // Emails are sent in the background: a mail problem never blocks or fails a
 // submission or an assignment; it is only logged.
 import nodemailer from "nodemailer";
-import { sectionLabel } from "./constants.js";
 
 const env = (k) => process.env[k]?.trim();
 const smtpConfigured = () => Boolean(env("SMTP_USER") && env("SMTP_PASS"));
@@ -54,12 +53,17 @@ async function sendSmtp({ to, subject, html }) {
 // Plain-text copy of the email for mail apps that don't show HTML.
 function htmlToText(html) {
   return html
-    .replace(/<br\s*\/?>|<\/(p|tr|h1|div)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<head[\s\S]*?<\/head>/i, "")
+    .replace(/\s+/g, " ")                              // source line breaks are not text
+    .replace(/<\/td>\s*<td[^>]*>/gi, ": ")             // "Label: value" for table rows
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|tr|table|div)>/gi, "\n\n")
+    .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")
     .replace(/[ \t]+/g, " ")
-    .replace(/\n[ \t]*/g, "\n")
+    .replace(/ ([.,:;!?])/g, "$1")
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -120,72 +124,98 @@ function notify(mail) {
 }
 
 // ---------- templates ----------
+//
+// Tahoma body, the portal's navy header, and a plain-text copy (SMTP) built
+// from the HTML. Wording as agreed with the Workshop.
 
 const h = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const statusLink = (arn) => {
+const FONT = "Tahoma, Geneva, Verdana, sans-serif";
+const HELP_EMAIL = "onlinejobcard@iacs.res.in";
+const HELP_EXT = "1703";
+
+// Track link: the portal's status window opened on this ARN.
+const trackLink = (arn) => {
   const base = env("APP_URL")?.replace(/\/+$/, "");
   return base ? `${base}/?arn=${encodeURIComponent(String(arn).replaceAll("/", "-"))}` : null;
 };
 
-function layout(title, intro, rows, arn) {
-  const link = statusLink(arn);
-  return `<!doctype html><html><body style="margin:0;background:#f4f5f9;font-family:Arial,Helvetica,sans-serif;color:#212529">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f5f9;padding:24px 12px"><tr><td align="center">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #e3e5ec">
-    <tr><td style="background:#041353;color:#ffffff;padding:16px 22px;font-size:15px;font-weight:bold">IACS Online Job Card Portal</td></tr>
-    <tr><td style="padding:22px">
-      <h1 style="font-size:19px;margin:0 0 10px;color:#041353">${h(title)}</h1>
-      <p style="margin:0 0 16px;line-height:1.5">${intro}</p>
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px">
-        ${rows.filter(([, v]) => v).map(([k, v]) => `<tr><td style="padding:8px 10px;border:1px solid #e3e5ec;background:#f7f8fc;width:38%;color:#555">${h(k)}</td><td style="padding:8px 10px;border:1px solid #e3e5ec">${v}</td></tr>`).join("")}
-      </table>
-      ${link ? `<p style="margin:20px 0 0"><a href="${h(link)}" style="display:inline-block;background:#041353;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:4px;font-weight:bold">Check application status</a></p>` : ""}
-      <p style="margin:20px 0 0;font-size:12px;color:#6c757d;line-height:1.5">Keep your Application Reference Number (ARN) to track this job card. This is an automatic email from the Workshop, IACS; please do not reply to it.</p>
+const p = (html, extra = "") => `<p style="margin:0 0 14px;font-family:${FONT};font-size:14px;line-height:1.6;color:#212529;${extra}">${html}</p>`;
+
+const arnBox = (arn) => `
+  <table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 18px;border-collapse:collapse">
+    <tr><td style="background:#f0f2ff;border-left:4px solid #041353;padding:10px 14px;font-family:${FONT};font-size:14px;color:#212529">
+      <strong>Application Reference Number (ARN):</strong>
+      <span style="font-family:Consolas,'Courier New',monospace;font-size:15px;font-weight:bold;color:#041353;letter-spacing:.5px">&nbsp;${h(arn)}</span>
     </td></tr>
-  </table></td></tr></table></body></html>`;
+  </table>`;
+
+const helpAndSignOff = () => `
+  ${p(`For any queries or assistance, please feel free to reach out to us at
+    <a href="mailto:${HELP_EMAIL}" style="color:#041353;font-weight:bold">${HELP_EMAIL}</a>
+    or contact us at <strong>Extension No. ${HELP_EXT}</strong>.`)}
+  ${p("We appreciate your patience and cooperation.")}
+  ${p("Regards,<br><strong>Team Online Job Card Portal</strong>", "margin:22px 0 0")}`;
+
+function layout(bodyHtml) {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f5f9;font-family:${FONT}">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f5f9;padding:24px 12px"><tr><td align="center">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border:1px solid #e3e5ec;border-radius:8px;overflow:hidden">
+      <tr><td style="background:#041353;padding:16px 24px;font-family:${FONT};font-size:16px;font-weight:bold;color:#ffffff">
+        Online Job Card Portal
+        <div style="font-size:12px;font-weight:normal;color:#c9d2ff;margin-top:2px">Workshop, Indian Association for the Cultivation of Science</div>
+      </td></tr>
+      <tr><td style="padding:26px 24px 24px">${bodyHtml}</td></tr>
+    </table>
+    <div style="font-family:${FONT};font-size:11px;color:#8a8f9c;margin-top:12px">This is an automatic email from the Online Job Card Portal.</div>
+  </td></tr></table>
+</body></html>`;
 }
 
 /** After a job card is submitted. */
 export function notifySubmitted(jc) {
+  const link = trackLink(jc.arn);
   notify({
     to: jc.email,
-    subject: `Job card received: ${jc.arn}`,
-    html: layout(
-      "Your job card application has been received",
-      `Dear ${h(jc.firstName)} ${h(jc.lastName)}, your application has been submitted. A technician will be assigned soon.`,
-      [
-        ["Application Reference Number", `<strong style="font-family:Consolas,monospace">${h(jc.arn)}</strong>`],
-        ["Section", h(sectionLabel(jc.section))],
-        ["CREW Serial Number", h(jc.crewSerialNumber)],
-        ["Room / Lab No.", h(jc.roomNumber)],
-        ["Description of the issue", h(jc.description)],
-      ],
-      jc.arn,
-    ),
+    subject: `Job Card Application Received: ${jc.arn}`,
+    html: layout(`
+      ${p(`Dear ${h(jc.firstName)},`)}
+      ${p("Greetings!")}
+      ${p("This is to inform you that we have successfully received your job card application.")}
+      ${arnBox(jc.arn)}
+      ${p("You will receive email notifications whenever there is an update regarding your job card application.")}
+      ${link ? `
+        ${p("You can check the current status of your application by visiting the link below:")}
+        <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 8px"><tr><td style="background:#041353;border-radius:4px">
+          <a href="${h(link)}" style="display:inline-block;padding:10px 20px;font-family:${FONT};font-size:14px;font-weight:bold;color:#ffffff;text-decoration:none">Track Your Application</a>
+        </td></tr></table>
+        ${p(`<a href="${h(link)}" style="color:#041353;font-size:12px;word-break:break-all">${h(link)}</a>`, "margin:0 0 18px")}` : ""}
+      ${helpAndSignOff()}`),
   });
 }
 
 /** After a technician is assigned (or reassigned). */
 export function notifyAssigned(jc, tech) {
-  const contact = tech.mobile || (tech.phone ? `Ext. ${tech.phone}` : null);
-  const badge = tech.amcName
-    ? `<span style="background:#fff3cd;color:#7a5300;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:bold">AMC Staff</span>`
-    : `<span style="background:#f0f2ff;color:#041353;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:bold">IACS Staff</span>`;
+  const contact = tech.mobile ? tech.mobile : tech.phone ? `Ext. ${tech.phone}` : "Not available";
+  const staff = tech.amcName ? `AMC Staff – ${tech.amcName}` : "IACS Staff";
+  const row = (label, value) => `<tr>
+      <td style="padding:8px 12px;border:1px solid #e3e5ec;background:#f7f8fc;font-family:${FONT};font-size:14px;color:#555;width:40%">${label}</td>
+      <td style="padding:8px 12px;border:1px solid #e3e5ec;font-family:${FONT};font-size:14px;color:#212529;font-weight:bold">${value}</td></tr>`;
   notify({
     to: jc.email,
-    subject: `Technician assigned: ${jc.arn}`,
-    html: layout(
-      "A technician has been assigned",
-      `Dear ${h(jc.firstName)} ${h(jc.lastName)}, a technician has been assigned to your job card and will attend to it.`,
-      [
-        ["Application Reference Number", `<strong style="font-family:Consolas,monospace">${h(jc.arn)}</strong>`],
-        ["Section", h(sectionLabel(jc.section))],
-        ["Technician", `${h(tech.name)} &nbsp;${badge}`],
-        ["AMC", h(tech.amcName)],
-        ["Contact", h(contact)],
-        ["Description of the issue", h(jc.description)],
-      ],
-      jc.arn,
-    ),
+    subject: `Technician Assigned – ${jc.arn}`,
+    html: layout(`
+      ${p(`Dear ${h(jc.firstName)},`)}
+      ${p("Greetings!")}
+      ${p("This is to inform you that a technician has been assigned to attend to your job card application.")}
+      ${arnBox(jc.arn)}
+      ${p("<strong>Technician Details:</strong>", "margin:0 0 8px")}
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 18px">
+        ${row("Technician Name", h(tech.name))}
+        ${row("Contact Number", tech.mobile ? `<a href="tel:+91${h(tech.mobile)}" style="color:#041353">${h(contact)}</a>` : h(contact))}
+        ${row("Staff Type", h(staff))}
+      </table>
+      ${p("The assigned technician is expected to visit your location shortly to attend to the reported service request. You are requested to kindly get in touch with the assigned technician, if required, to coordinate and confirm your availability at the location for the scheduled visit.")}
+      ${helpAndSignOff()}`),
   });
 }

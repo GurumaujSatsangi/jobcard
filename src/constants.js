@@ -26,6 +26,19 @@ export const PS_STATUS = { ASSIGNED: "ASSIGNED", CLOSED: "CLOSED" };
 
 export const OFFICIAL_EMAIL_DOMAIN = "iacs.res.in";
 
+// Indentor emails (job card form, status search by email). Set to true to
+// accept only @iacs.res.in addresses again; for now any valid email is allowed.
+export const REQUIRE_OFFICIAL_EMAIL = false;
+
+export function isAllowedEmail(email) {
+  const e = String(email ?? "").trim().toLowerCase();
+  if (e.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e)) return false;
+  return !REQUIRE_OFFICIAL_EMAIL || e.endsWith(`@${OFFICIAL_EMAIL_DOMAIN}`);
+}
+export const emailRuleText = () => (REQUIRE_OFFICIAL_EMAIL
+  ? `Please enter your official @${OFFICIAL_EMAIL_DOMAIN} email.`
+  : "Please enter a valid email address.");
+
 export const HELPDESK = {
   email: "onlinejobcard@iacs.res.in",
   extension: "1703",

@@ -26,11 +26,19 @@
         </div>
 
         <div class="field">
+<% if (REQUIRE_OFFICIAL_EMAIL) { %>
           <label class="form-label" for="email">Official email <span class="req">*</span></label>
-          <input type="email" class="form-control" id="email" name="email" required autocomplete="email"
+          <input type="email" class="form-control" id="email" name="email" required autocomplete="email" maxlength="255"
                  pattern="^[^\s@]+@<%= OFFICIAL_EMAIL_DOMAIN.replace('.', '\\.') %>$" placeholder="yourname@<%= OFFICIAL_EMAIL_DOMAIN %>" aria-describedby="emailHelp">
           <div class="form-text" id="emailHelp">Only @<%= OFFICIAL_EMAIL_DOMAIN %> addresses are accepted.</div>
           <div class="invalid-feedback" data-for="email">Please enter your official @<%= OFFICIAL_EMAIL_DOMAIN %> email.</div>
+<% } else { %>
+          <label class="form-label" for="email">Email <span class="req">*</span></label>
+          <input type="email" class="form-control" id="email" name="email" required autocomplete="email" maxlength="255"
+                 pattern="^[^\s@]+@[^\s@]+\.[^\s@]{2,}$" placeholder="yourname@<%= OFFICIAL_EMAIL_DOMAIN %>" aria-describedby="emailHelp">
+          <div class="form-text" id="emailHelp">Updates about this job card are sent to this address. Your official @<%= OFFICIAL_EMAIL_DOMAIN %> email is preferred.</div>
+          <div class="invalid-feedback" data-for="email">Please enter a valid email address.</div>
+<% } %>
         </div>
 
         <div class="row g-3 field">

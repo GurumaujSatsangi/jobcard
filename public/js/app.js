@@ -532,7 +532,7 @@ import { openQrScanner } from "/js/qr-scan.js";
   const SAVED_FIELDS = [
     ["firstName", "First name"],
     ["lastName", "Last name"],
-    ["email", "Official email"],
+    ["email", "Email"],
     ["contactNumber", "IACS extension no."],
     ["department", "School / Department / Section / Unit"],
   ];

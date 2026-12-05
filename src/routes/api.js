@@ -8,7 +8,7 @@ import { query, withTransaction, nextArnNumber } from "../db.js";
 import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import { notifySubmitted } from "../mailer.js";
 import {
-  SECTIONS, AC_ITEM_TYPES, OFFICIAL_EMAIL_DOMAIN, STATUS, ROOM_SECTIONS, sectionLabel, itemTypeLabel, normalizeCrewSerial,
+  SECTIONS, AC_ITEM_TYPES, STATUS, isAllowedEmail, emailRuleText, ROOM_SECTIONS, sectionLabel, itemTypeLabel, normalizeCrewSerial,
   arnFor, arnFromParam,
 } from "../constants.js";
 
@@ -110,8 +110,8 @@ const emailSearchLimiter = rateLimit({
 router.get("/job-cards-by-email", emailSearchLimiter, async (req, res, next) => {
   try {
     const email = (typeof req.query.email === "string" ? req.query.email : "").trim().toLowerCase().slice(0, 255);
-    if (!new RegExp(`^[^\\s@]+@${OFFICIAL_EMAIL_DOMAIN.replace(".", "\\.")}$`).test(email)) {
-      return res.status(400).json({ error: `Enter the official @${OFFICIAL_EMAIL_DOMAIN} email used on the application.` });
+    if (!isAllowedEmail(email)) {
+      return res.status(400).json({ error: "Enter the email address used on the application." });
     }
     const { rows } = await query(
       `SELECT arn, first_name, last_name, section, created_at
@@ -247,8 +247,7 @@ function validate(body) {
 
   if (!data.firstName) errors.firstName = "First name is required.";
   if (!data.lastName) errors.lastName = "Last name is required.";
-  if (!new RegExp(`^[^\\s@]+@${OFFICIAL_EMAIL_DOMAIN.replace(".", "\\.")}$`).test(data.email))
-    errors.email = `Please enter your official @${OFFICIAL_EMAIL_DOMAIN} email.`;
+  if (!isAllowedEmail(data.email)) errors.email = emailRuleText();
   if (!/^\d{1,4}$/.test(data.contactNumber)) errors.contactNumber = "Enter a valid IACS extension number (up to 4 digits).";
   if (!data.department) errors.department = "This field is required.";
   if (!SECTIONS.some((x) => x.value === data.section)) errors.section = "Please select a section.";
