@@ -40,10 +40,11 @@ function smtpTransport() {
   return transport;
 }
 
-async function sendSmtp({ to, subject, html }) {
+async function sendSmtp({ to, cc, subject, html }) {
   await smtpTransport().sendMail({
     from: { name: "IACS Online Job Card Portal", address: env("MAIL_FROM") },
     to,
+    ...(cc ? { cc } : {}),
     subject,
     html,
     text: htmlToText(html),
@@ -96,7 +97,7 @@ export async function sendMail(mail) {
   return smtpConfigured() ? sendSmtp(mail) : sendGraph(mail);
 }
 
-async function sendGraph({ to, subject, html }) {
+async function sendGraph({ to, cc, subject, html }) {
   const res = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(env("MAIL_FROM"))}/sendMail`, {
     method: "POST",
     headers: { Authorization: `Bearer ${await getToken()}`, "Content-Type": "application/json" },
@@ -105,6 +106,7 @@ async function sendGraph({ to, subject, html }) {
         subject,
         body: { contentType: "HTML", content: html },
         toRecipients: [{ emailAddress: { address: to } }],
+        ...(cc ? { ccRecipients: [].concat(cc).map((address) => ({ emailAddress: { address } })) } : {}),
       },
       saveToSentItems: true,
     }),
@@ -114,6 +116,15 @@ async function sendGraph({ to, subject, html }) {
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) token = null;
     throw new Error(`Graph sendMail ${res.status}: ${data.error?.message ?? ""}`);
+  }
+}
+
+/** Send now and report: "SENT", "FAILED" or "NOT_CONFIGURED" (never throws). */
+async function sendReported(mail) {
+  if (!mailConfigured()) return "NOT_CONFIGURED";
+  try { await sendMail(mail); return "SENT"; } catch (err) {
+    console.error(`Email to ${mail.to} not sent:`, err.message);
+    return "FAILED";
   }
 }
 
@@ -222,5 +233,70 @@ export function notifyAssigned(jc, techs) {
       </table>
       ${p("The assigned technician is expected to visit your location shortly to attend to the reported service request. You are requested to kindly get in touch with the assigned technician, if required, to coordinate and confirm your availability at the location for the scheduled visit.")}
       ${helpAndSignOff()}`),
+  });
+}
+
+const regards = () => p("Regards,<br><strong>Team Online Job Card Portal</strong>", "margin:22px 0 0");
+const helpLink = `<a href="mailto:${HELP_EMAIL}" style="color:#041353;font-weight:bold">${HELP_EMAIL}</a>`;
+const kvRow = (label, value) => `<tr>
+      <td style="padding:8px 12px;border:1px solid #e3e5ec;background:#f7f8fc;font-family:${FONT};font-size:14px;color:#555;width:40%">${label}</td>
+      <td style="padding:8px 12px;border:1px solid #e3e5ec;font-family:${FONT};font-size:14px;color:#212529;font-weight:bold">${value}</td></tr>`;
+const kvTable = (rows) => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 18px">${rows}</table>`;
+
+/** After an admin rejects a job card. */
+export function notifyRejected(jc, { reason, remarks }) {
+  notify({
+    to: jc.email,
+    subject: `Job Card Application Rejected: ${jc.arn}`,
+    html: layout(`
+      ${p(`Dear ${h(jc.firstName)} ${h(jc.lastName)},`)}
+      ${p("Greetings!")}
+      ${p("We regret to inform you that your job card application has been rejected.")}
+      ${arnBox(jc.arn)}
+      ${kvTable(kvRow("Reason for Rejection", h(reason)) + kvRow("Admin Remarks", remarks ? h(remarks).replace(/\n/g, "<br>") : "—"))}
+      ${p(`We request you to kindly review the reason for rejection. If you require any clarification or assistance, please feel free to reach out to us at ${helpLink} or contact us at <strong>Extension No. ${HELP_EXT}</strong>.`)}
+      ${p("Thank you for your understanding.")}
+      ${regards()}`),
+  });
+}
+
+/** Vacation mode: the temporary access link. CC to the portal mailbox. Returns the send result. */
+export function sendVacationLink({ email, startDate, endDate, link }) {
+  return sendReported({
+    to: email,
+    cc: HELP_EMAIL,
+    subject: "Online Job Card Portal – Temporary Access Link - VACATION MODE",
+    html: layout(`
+      ${p("Dear Sir/Ma'am,")}
+      ${p("Greetings!")}
+      ${p("A temporary access link has been generated to view job card applications submitted during the specified vacation period.")}
+      ${p("<strong>Access Details:</strong>", "margin:0 0 8px")}
+      ${kvTable(kvRow("Start Date", h(startDate)) + kvRow("End Date", h(endDate))
+        + kvRow("Access Link", `<a href="${h(link)}" style="color:#041353;word-break:break-all">${h(link)}</a>`))}
+      <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 18px"><tr><td style="background:#041353;border-radius:4px">
+        <a href="${h(link)}" style="display:inline-block;padding:10px 20px;font-family:${FONT};font-size:14px;font-weight:bold;color:#ffffff;text-decoration:none">Open Job Card Applications</a>
+      </td></tr></table>
+      ${p("The link provides access to job card applications across all sections submitted within the specified date range.")}
+      ${p("Please note that this link will remain active only until the end date mentioned above and will automatically expire thereafter.")}
+      ${p(`In case of any query, please feel free to reach out to us at ${helpLink} or contact us at <strong>Extension Number ${HELP_EXT}</strong>.`)}
+      ${regards()}`),
+  });
+}
+
+/** Vacation mode: one-time password for opening the link. Returns the send result. */
+export function sendVacationOtp({ email, code, minutes }) {
+  return sendReported({
+    to: email,
+    subject: `Your verification code: ${code} – Online Job Card Portal`,
+    html: layout(`
+      ${p("Dear Sir/Ma'am,")}
+      ${p("Greetings!")}
+      ${p("Use the verification code below to open the job card applications (vacation mode access link):")}
+      <table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 18px;border-collapse:collapse">
+        <tr><td style="background:#f0f2ff;border-left:4px solid #041353;padding:12px 18px;font-family:Consolas,'Courier New',monospace;font-size:24px;font-weight:bold;letter-spacing:6px;color:#041353">${h(code)}</td></tr>
+      </table>
+      ${p(`This code is valid for ${minutes} minutes and can be used once. If you did not request it, you can ignore this email.`)}
+      ${p(`In case of any query, please feel free to reach out to us at ${helpLink} or contact us at <strong>Extension Number ${HELP_EXT}</strong>.`)}
+      ${regards()}`),
   });
 }

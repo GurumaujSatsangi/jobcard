@@ -1,4 +1,4 @@
-// Store: Manage inventory. All items with stock, register a new item, add a
+// Manage inventory (store and admin dashboards; the admin also gets "Edit quantity"). All items with stock, register a new item, add a
 // purchase record (adds stock) and open an item's issue record PDF.
 const $ = (id) => document.getElementById(id);
 const esc = (v) =>
@@ -7,6 +7,9 @@ const dash = (v) => (v ? esc(v) : "—");
 
 const dialog = $("inventoryDialog");
 const state = { items: [], item: null };
+const API = dialog.dataset.api || "/store/api";        // /store/api or /admin/api/inventory
+const LOGIN = dialog.dataset.login || "/store/login";
+const canAdjust = dialog.hasAttribute("data-can-adjust");
 
 async function api(url, { method = "GET", body, form } = {}) {
   const res = await fetch(url, {
@@ -14,7 +17,7 @@ async function api(url, { method = "GET", body, form } = {}) {
     headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
     body: form ?? (body ? JSON.stringify(body) : undefined),
   });
-  if (res.status === 401) { location.href = "/store/login"; throw new Error("Signed out"); }
+  if (res.status === 401) { location.href = LOGIN; throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || "Something went wrong. Please try again."), { errors: data.errors });
   return data;
@@ -42,7 +45,7 @@ async function loadList() {
   $("invMsg").innerHTML = '<div class="list-msg">Loading…</div>';
   $("invRows").innerHTML = "";
   try {
-    state.items = await api("/store/api/items");
+    state.items = await api(`${API}/items`);
     renderList();
   } catch (err) {
     $("invMsg").innerHTML = `<div class="list-msg text-danger">${esc(err.message)}</div>`;
@@ -67,11 +70,12 @@ function renderList() {
       <td class="text-end">
         <span class="row-actions">
           <button type="button" class="btn btn-outline theme-primary btn-sm" data-add="${i.id}"><i class="bi bi-plus-circle" aria-hidden="true"></i> Add inventory record</button>
-          <a class="btn btn-subtle theme-secondary btn-sm" href="/store/api/items/${i.id}/keytag.png" download
+          <a class="btn btn-subtle theme-secondary btn-sm" href="${API}/items/${i.id}/keytag.png" download
              title="Download the barcode keytag (PNG) for ${esc(i.code)}"><i class="bi bi-upc" aria-hidden="true"></i> Keytag</a>
-          <a class="btn btn-subtle theme-secondary btn-sm" href="/store/api/items/${i.id}/issues.pdf" target="_blank" rel="noopener"
+          <a class="btn btn-subtle theme-secondary btn-sm" href="${API}/items/${i.id}/issues.pdf" target="_blank" rel="noopener"
              title="PDF of the ARNs ${esc(i.code)} was issued to"><i class="bi bi-file-earmark-pdf" aria-hidden="true"></i> Issued ARNs</a>
           <button type="button" class="btn btn-subtle theme-secondary btn-sm" data-edit="${i.id}">Edit</button>
+          ${canAdjust ? `<button type="button" class="btn btn-subtle theme-secondary btn-sm" data-adjust="${i.id}"><i class="bi bi-pencil-square" aria-hidden="true"></i> Edit quantity</button>` : ""}
         </span>
       </td>
     </tr>`).join("");
@@ -111,7 +115,9 @@ $("invRows").addEventListener("click", (e) => {
   const add = Number(e.target.closest("[data-add]")?.dataset.add);
   if (add) return openPurchase(add);
   const edit = Number(e.target.closest("[data-edit]")?.dataset.edit);
-  if (edit) openItemForm(state.items.find((i) => i.id === edit));
+  if (edit) return openItemForm(state.items.find((i) => i.id === edit));
+  const adj = Number(e.target.closest("[data-adjust]")?.dataset.adjust);
+  if (adj) openAdjust(state.items.find((i) => i.id === adj));
 });
 
 /* ---------- form helpers ---------- */
@@ -182,8 +188,8 @@ $("newItemForm").addEventListener("submit", (e) => {
   if (Object.keys(errors).length) return showErrors(form, { message: "Please fill in the highlighted fields.", errors });
   submitting(form, async () => {
     const item = editingItem
-      ? await api(`/store/api/items/${editingItem.id}`, { method: "PUT", body: data })
-      : await api("/store/api/items", { method: "POST", body: data });
+      ? await api(`${API}/items/${editingItem.id}`, { method: "PUT", body: data })
+      : await api(`${API}/items`, { method: "POST", body: data });
     await loadList();
     show("list");
     note(editingItem
@@ -200,7 +206,7 @@ async function openPurchase(id) {
   clearErrors(form);
   note("");
   try {
-    state.item = await api(`/store/api/items/${id}`);
+    state.item = await api(`${API}/items/${id}`);
   } catch (err) {
     $("invMsg").innerHTML = `<div class="flash flash-err" role="alert"><i class="bi bi-exclamation-circle" aria-hidden="true"></i><span>${esc(err.message)}</span></div>`;
     return;
@@ -250,10 +256,48 @@ $("purchaseForm").addEventListener("submit", (e) => {
   }
   if (Object.keys(errors).length) return showErrors(form, { message: "Please correct the highlighted fields.", errors });
   submitting(form, async () => {
-    const updated = await api(`/store/api/items/${i.id}/purchases`, { method: "POST", form: new FormData(form) });
+    const updated = await api(`${API}/items/${i.id}/purchases`, { method: "POST", form: new FormData(form) });
     await loadList();
     show("list");
     note(`Added ${qty} ${i.unit} to ${i.code}. Now in stock: ${updated.available} ${i.unit}.`);
+  });
+});
+
+/* ---------- edit quantity (admin only) ---------- */
+
+let adjusting = null;
+function openAdjust(item) {
+  const form = $("adjustForm");
+  if (!form || !item) return;
+  adjusting = item;
+  form.reset();
+  clearErrors(form);
+  note("");
+  $("adjTitle").textContent = `Edit quantity: ${item.code}`;
+  $("adjSub").textContent = `${item.name} · now in stock: ${item.available} ${item.unit}`;
+  $("adjUnit").textContent = `(${item.unit}${item.decimalAllowed ? "" : ", whole numbers"})`;
+  $("adjQty").value = item.available;
+  $("adjQty").inputMode = item.decimalAllowed ? "decimal" : "numeric";
+  show("adjust");
+  setTimeout(() => $("adjQty").select(), 50);
+}
+
+$("adjustForm")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  clearErrors(form);
+  const i = adjusting;
+  const qty = $("adjQty").value.trim();
+  if (!(i.decimalAllowed ? /^\d+(\.\d{1,3})?$/ : /^\d+$/).test(qty)) {
+    return showErrors(form, { message: "Please correct the quantity.", errors: {
+      quantity: i.decimalAllowed ? "Enter a number of 0 or more (up to 3 decimal places)." : `Enter a whole number of 0 or more (${i.unit}).`,
+    } });
+  }
+  submitting(form, async () => {
+    const out = await api(`${API}/items/${i.id}/quantity`, { method: "PUT", body: { quantity: qty, reason: $("adjReason").value } });
+    await loadList();
+    show("list");
+    note(out.message);
   });
 });
 

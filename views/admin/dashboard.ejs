@@ -3,9 +3,15 @@
 
 <main class="flex-grow-1 page">
   <div class="container">
-    <div class="page-head">
-      <h1>Admin</h1>
-      <p><%= admin.name %> &middot; <%= admin.department %> &middot; Ext. <%= admin.contact_number %></p>
+    <div class="page-head d-flex flex-wrap align-items-end justify-content-between gap-3">
+      <div>
+        <h1>Admin</h1>
+        <p><%= admin.name %> &middot; <%= admin.department %> &middot; Ext. <%= admin.contact_number %></p>
+      </div>
+      <button type="button" class="btn btn-outline theme-primary" data-bs-toggle="dialog" data-bs-target="#profileDialog">
+        <i class="bi bi-person-circle" aria-hidden="true"></i> My profile &amp; vacation mode
+        <span class="pill pill-open ms-1" id="vacOnBadge" hidden>Vacation mode ON</span>
+      </button>
     </div>
 
     <div class="row g-5">
@@ -44,6 +50,13 @@
           <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#memoDialog">Open</button>
         </section>
       </div>
+      <div class="col-12 md:col-4">
+        <section class="panel panel-body action-card">
+          <h2><i class="bi bi-boxes" aria-hidden="true"></i> Manage inventory</h2>
+          <p>See stock, register items, add purchase records, keytags and issue records, and correct an item's quantity.</p>
+          <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#inventoryDialog">Open</button>
+        </section>
+      </div>
     </div>
   </div>
 </main>
@@ -66,6 +79,7 @@
           <option value="open">Open</option>
           <option value="unassigned">Not yet assigned</option>
           <option value="closed">Closed</option>
+          <option value="rejected">Rejected</option>
           <option value="all">All</option>
         </select>
       </form>
@@ -389,6 +403,70 @@
 </dialog>
 
 <!-- ============ Memo record book ============ -->
+<!-- ============ Admin profile & vacation mode ============ -->
+<dialog class="dialog dialog-xl dialog-scrollable admin-dialog" id="profileDialog" aria-labelledby="profileTitle">
+  <div class="dialog-header">
+    <h2 class="dialog-title" id="profileTitle">My profile</h2>
+    <button type="button" class="btn-close" data-bs-dismiss="dialog" aria-label="Close"></button>
+  </div>
+  <div class="dialog-body">
+    <div class="form-section">
+      <div class="form-section-title">Profile</div>
+      <div class="table-responsive"><table class="kv-table"><tbody>
+        <tr><th scope="row">Name</th><td><%= admin.name %></td></tr>
+        <tr><th scope="row">Email</th><td><%= admin.email %></td></tr>
+        <tr><th scope="row">Department</th><td><%= admin.department %></td></tr>
+        <tr><th scope="row">Extension</th><td><%= admin.contact_number %></td></tr>
+      </tbody></table></div>
+    </div>
+
+    <form class="form-section" id="vacationForm" novalidate>
+      <div class="form-section-title">Vacation mode</div>
+      <p class="small text-muted-2 mb-4">Turning on vacation mode creates a link that shows the job card applications of all sections submitted
+        between the start and end dates. The link is emailed to the address below (with a copy to <%= HELPDESK.email %>),
+        works from the start date until the end date, and then expires by itself. Opening it needs a one-time code sent to that email;
+        after verifying, access stays open for one hour.</p>
+      <div class="flash flash-err" data-form-error role="alert" hidden></div>
+      <div class="flash flash-ok" id="vacNote" role="status" hidden></div>
+      <div class="row g-4">
+        <div class="col-12 md:col-6 field">
+          <label class="form-label" for="vacEmail">Email address <span class="req">*</span></label>
+          <input type="email" class="form-control" id="vacEmail" name="email" maxlength="255" autocomplete="off" required>
+          <div class="invalid-feedback" data-for="email"></div>
+        </div>
+        <div class="col-6 md:col-3 field">
+          <label class="form-label" for="vacStart">Start date <span class="req">*</span></label>
+          <input type="date" class="form-control" id="vacStart" name="startDate" required>
+          <div class="invalid-feedback" data-for="startDate"></div>
+        </div>
+        <div class="col-6 md:col-3 field">
+          <label class="form-label" for="vacEnd">End date <span class="req">*</span></label>
+          <input type="date" class="form-control" id="vacEnd" name="endDate" required>
+          <div class="invalid-feedback" data-for="endDate"></div>
+        </div>
+      </div>
+      <div class="form-actions">
+        <span class="flex-grow-1"></span>
+        <button type="submit" class="btn btn-solid theme-primary"><i class="bi bi-airplane" aria-hidden="true"></i> Turn on vacation mode and send link</button>
+      </div>
+    </form>
+
+    <div class="form-section">
+      <div class="form-section-title">All vacations</div>
+      <div class="table-responsive">
+        <table class="data-table vac-list">
+          <thead><tr><th>Dates</th><th>Sent to</th><th>Status</th><th>Link</th><th>Created</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="vacRows"></tbody>
+        </table>
+      </div>
+      <div id="vacMsg"></div>
+    </div>
+  </div>
+</dialog>
+
+<!-- ============ Manage inventory ============ -->
+<%- include("../partials/inventory-dialog", { invApi: "/admin/api/inventory", loginUrl: "/admin/login", canAdjust: true }) %>
+
 <%- include("../partials/memo-dialog", { memoApi: "/admin/api/memos", loginUrl: "/admin/login", canReset: true }) %>
 
-<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js"] }) %>
+<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js", "/js/store-inventory.js", "/js/admin-profile.js"] }) %>

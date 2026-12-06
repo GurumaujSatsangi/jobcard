@@ -2,7 +2,9 @@
 // delete/deactivate). A parent technician is only saved once they have shared
 // their mobile number with the Telegram bot (so job alerts reach them);
 // otherwise the admin can retry after 120 s. Child technicians work under a
-// parent: no passcode, no Telegram, and their jobs show in the parent's login.
+// parent: no passcode or Telegram needed, and their jobs show in the parent's
+// login. The admin can generate a passcode for a child later (Telegram needed
+// then); it stays a child and can sign in to see the jobs assigned to it.
 const $ = (id) => document.getElementById(id);
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -86,13 +88,14 @@ async function loadTechs() {
           ${t.active ? "" : '<span class="pill pill-muted">Inactive</span>'}
           <div class="small text-muted-2">${t.role === "CHILD" ? `Child of ${esc(t.parentName ?? "—")}` : "Parent technician"} · email shows ${t.contactShown === "EXTENSION" ? "extension" : "mobile"}${t.orgName ? ` · ${t.staffType === "AGENCY" ? "Agency" : "AMC"}: ${esc(t.orgName)}` : ""}</div>
         </td>
-        <td class="text-nowrap">${dash(t.mobile)}${t.role !== "CHILD" && t.mobile && !t.telegramLinked ? '<div class="small text-danger">Telegram not linked: no job alerts</div>' : ""}</td>
+        <td class="text-nowrap">${dash(t.mobile)}${(t.role !== "CHILD" || t.hasPasscode) && t.mobile && !t.telegramLinked ? '<div class="small text-danger">Telegram not linked: no job alerts</div>' : ""}</td>
         <td class="text-nowrap">${dash(t.extension)}</td>
         <td class="text-end">
           <span class="row-actions">
             ${t.active ? `
               <button type="button" class="btn btn-outline theme-primary btn-sm" data-edit="${t.id}">Edit</button>
-              ${t.role === "CHILD" ? "" : `<button type="button" class="btn btn-subtle theme-secondary btn-sm" data-reset="${t.id}">Reset passcode</button>`}
+              ${!t.active ? "" : t.role !== "CHILD" || t.hasPasscode ? `<button type="button" class="btn btn-subtle theme-secondary btn-sm" data-reset="${t.id}">Reset passcode</button>`
+                : `<button type="button" class="btn btn-subtle theme-secondary btn-sm" data-reset="${t.id}" data-first title="Lets this child technician sign in to see the jobs assigned to them">Generate passcode</button>`}
               <button type="button" class="btn btn-subtle theme-danger btn-sm" data-delete="${t.id}"><i class="bi bi-trash" aria-hidden="true"></i> Delete</button>`
               : `<button type="button" class="btn btn-outline theme-primary btn-sm" data-reactivate="${t.id}">Reactivate</button>`}
           </span>
@@ -122,9 +125,12 @@ $("techRows").addEventListener("click", async (e) => {
   if (btn.dataset.edit) return openForm(t);
   try {
     if (btn.dataset.reset) {
-      if (!confirm(`Give ${t.name} a new passcode? Their old passcode stops working, they are signed out, and the new passcode is sent to them on Telegram.`)) return;
+      const first = btn.hasAttribute("data-first");
+      if (!confirm(first
+        ? `Generate a passcode for ${t.name}? They stay a child of ${t.parentName ?? "their parent"}, and can sign in to see the jobs assigned to them. They must first share their mobile number with the Telegram bot; the passcode is sent to them there.`
+        : `Give ${t.name} a new passcode? Their old passcode stops working, they are signed out, and the new passcode is sent to them on Telegram.`)) return;
       const { passcode, passcodeSent } = await api(`/admin/api/technicians/${id}/reset-passcode`, { method: "POST" });
-      $("techNote").innerHTML = passcodeNote(t.name, passcode, "New passcode created.", passcodeSent);
+      $("techNote").innerHTML = passcodeNote(t.name, passcode, first ? `Passcode created. ${t.name} stays a child technician.` : "New passcode created.", passcodeSent);
     } else if (btn.dataset.delete) {
       if (!confirm(`Delete ${t.name}? If they have job history the account is deactivated instead.`)) return;
       const r = await api(`/admin/api/technicians/${id}`, { method: "DELETE" });

@@ -10,6 +10,7 @@ import apiRouter, { UPLOAD_DIR } from "./routes/api.js";
 import technicianRouter from "./routes/technician.js";
 import adminRouter from "./routes/admin.js";
 import storeRouter from "./routes/store.js";
+import vacationRouter from "./routes/vacation.js";
 import { SECTIONS, AC_ITEM_TYPES, HELPDESK, OFFICIAL_EMAIL_DOMAIN, REQUIRE_OFFICIAL_EMAIL, VIDEOS } from "./constants.js";
 
 const app = express();
@@ -68,6 +69,7 @@ app.use("/api", apiRouter);
 app.use("/technician", technicianRouter);
 app.use("/admin", adminRouter);
 app.use("/store", storeRouter);
+app.use("/vacation", vacationRouter);
 
 // Unknown addresses: API calls get a 404 JSON answer (a redirect would hand
 // scripts an HTML page they can't read); pages go back to the home page.

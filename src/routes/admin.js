@@ -6,7 +6,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { query, withTransaction, nextArnNumber, nextPreventiveRef } from "../db.js";
 import {
-  SECTIONS, STATUS, PS_STATUS, PREVENTIVE_TYPES, sectionLabel, itemTypeLabel, normalizeCrewSerial, arnFromParam, arnPath,
+  SECTIONS, STATUS, PS_STATUS, STORE_UNITS, REJECTION_REASONS, PREVENTIVE_TYPES, sectionLabel, itemTypeLabel, normalizeCrewSerial, arnFromParam, arnPath,
 } from "../constants.js";
 import { AC_FIELDS, validateAc } from "../ac-fields.js";
 import { analyseCsv, templateCsv } from "../ac-import.js";
@@ -16,9 +16,11 @@ import { preventivePdf } from "../preventive-pdf.js";
 import { serviceHistoryPdf } from "../service-history-pdf.js";
 import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin } from "../auth/admin-auth.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
+import { inventoryRouter } from "./store.js";
 import { UPLOAD_DIR } from "./api.js";
 import { listMemos, createMemo, resetMemoYear } from "../memos.js";
-import { notifyAssigned } from "../mailer.js";
+import { notifyAssigned, notifyRejected, sendVacationLink } from "../mailer.js";
+import { newToken, vacationLink, vacationState, dayString, fmtDayLong, todayIst } from "../vacation.js";
 import { techNamesSql, techniciansOfJob, techContact } from "../assignments.js";
 import crypto from "node:crypto";
 import { passcodeLookup, hashPasscode } from "../auth/technician-auth.js";
@@ -95,6 +97,7 @@ router.get("/", asyncRoute(async (req, res) => {
     hideNotice: true,
     acFields: AC_FIELDS,
     preventiveTypes: PREVENTIVE_TYPES,
+    STORE_UNITS,
   });
 }));
 
@@ -134,6 +137,7 @@ const techJson = (t, parents = new Map()) => ({
   extension: t.phone || null,
   contactShown: t.contact_display === "EXTENSION" ? "EXTENSION" : "MOBILE",
   telegramLinked: Boolean(t.telegram_user_id),
+  hasPasscode: Boolean(t.passcode_hash),
   active: Boolean(t.active),
   createdAt: fmt(t.created_at),
 });
@@ -292,13 +296,17 @@ router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
   }
   await ensureMobileFree(t.mobile, current.id);
   const parent = t.role === "PARENT";
-  // Parents: check Telegram again when the number changes (or was never checked).
-  const telegramUserId = !parent ? (t.mobile === current.mobile && current.telegram_user_id) || await optionalTelegram(t.mobile)
+  // A child that was given a passcode (it can sign in) keeps it, and like a
+  // parent needs Telegram. Parent -> child: the passcode is removed.
+  const toChild = !parent && current.role !== "CHILD";
+  const signsIn = parent || (!toChild && Boolean(current.passcode_hash));
+  // Accounts that sign in: check Telegram again when the number changes (or was never checked).
+  const telegramUserId = !signsIn ? (t.mobile === current.mobile && current.telegram_user_id) || await optionalTelegram(t.mobile)
     : t.mobile !== current.mobile || !current.telegram_user_id ? await requireTelegram(t.mobile)
     : current.telegram_user_id;
-  // Child -> parent: give a passcode. Parent -> child: remove it and sign out.
+  // Child -> parent: give a passcode (unless it already has one). Parent -> child: remove it and sign out.
   const code = parent && !current.passcode_hash ? await uniquePasscode() : null;
-  const passcodeSql = code ? ", passcode_lookup = ?, passcode_hash = ?" : !parent ? ", passcode_lookup = NULL, passcode_hash = NULL" : "";
+  const passcodeSql = code ? ", passcode_lookup = ?, passcode_hash = ?" : toChild ? ", passcode_lookup = NULL, passcode_hash = NULL" : "";
   await query(
     `UPDATE technician_accounts
         SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, contact_display = ?, role = ?, parent_id = ? ${passcodeSql}
@@ -306,19 +314,23 @@ router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
     [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, t.role, t.parentId,
       ...(code ? [passcodeLookup(code), await hashPasscode(code)] : []), current.id],
   );
-  if (!parent) await revokeAllTechnician(current.id);
+  if (toChild) await revokeAllTechnician(current.id);
   const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
   res.json({ technician: techJson(await findTechnician(current.id)), passcode: code, passcodeSent });
 }));
 
 router.post("/api/technicians/:id/reset-passcode", asyncRoute(async (req, res) => {
   const t = await findTechnician(req.params.id);
-  if (t.role === "CHILD") throw httpError(400, "Child technicians don't have a passcode; their jobs show in the parent technician's login.");
+  if (!t.active) throw httpError(409, `${t.name} is inactive. Reactivate the account first.`);
+  // A child can be given a passcode later (it stays a child): like a parent it
+  // must first share its mobile number with the Telegram bot.
+  const telegramUserId = t.role === "CHILD" ? await requireTelegram(t.mobile) : t.telegram_user_id;
+  const first = !t.passcode_hash;
   const code = await uniquePasscode();
-  await query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ? WHERE id = ?",
-    [passcodeLookup(code), await hashPasscode(code), t.id]);
+  await query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ?, telegram_user_id = ? WHERE id = ?",
+    [passcodeLookup(code), await hashPasscode(code), telegramUserId, t.id]);
   await revokeAllTechnician(t.id);
-  const passcodeSent = await sendTechnicianAlert(t.telegram_user_id, passcodeText(t.name, code, { reset: true }));
+  const passcodeSent = await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code, { reset: !first }));
   res.json({ passcode: code, passcodeSent });
 }));
 
@@ -369,6 +381,124 @@ router.post("/api/memos", asyncRoute(async (req, res) => {
 // Admin only: start the next memo year (e.g. 2026-27 -> 2027-28); numbers restart at 0001.
 router.post("/api/memos/reset", asyncRoute(async (_req, res) => res.json(await resetMemoYear())));
 
+// ---------- inventory (same as the store's, plus "edit quantity") ----------
+
+// Admin only: set an item's stock to a corrected figure. The change is kept in
+// inventory_adjustments.
+router.put("/api/inventory/items/:id/quantity", asyncRoute(async (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const qty = text(req.body?.quantity, 20);
+  const reason = text(req.body?.reason, 500);
+  const out = await withTransaction(async (tx) => {
+    const { rows: [item] } = await tx.query("SELECT * FROM inventory_items WHERE id = ? FOR UPDATE", [id]);
+    if (!item) throw httpError(404, "That item doesn't exist.");
+    const ok = (item.decimal_allowed ? /^\d{1,11}(\.\d{1,3})?$/ : /^\d{1,11}$/).test(qty);
+    if (!ok) {
+      throw Object.assign(httpError(400, item.decimal_allowed
+        ? "Enter the quantity as a number of 0 or more (up to 3 decimal places)."
+        : `Enter the quantity as a whole number of 0 or more (${item.unit}).`), { errors: { quantity: "Check the quantity." } });
+    }
+    const newQty = Number(qty).toFixed(3);
+    await tx.query("UPDATE inventory_items SET quantity = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?", [newQty, item.id]);
+    await tx.query(
+      "INSERT INTO inventory_adjustments (item_id, old_quantity, new_quantity, reason, admin_id, admin_name) VALUES (?,?,?,?,?,?)",
+      [item.id, item.quantity, newQty, reason || null, req.admin.id, req.admin.name],
+    );
+    return { code: item.item_code, unit: item.unit, from: String(Number(item.quantity)), to: String(Number(newQty)) };
+  });
+  res.json({ ...out, message: `${out.code}: quantity changed from ${out.from} to ${out.to} ${out.unit}.` });
+}));
+
+// Register items, add purchase records, keytags, issue records: the store's own routes.
+router.use("/api/inventory", (req, _res, next) => {
+  req.store = { id: null, name: `${req.admin.name} (Admin)` };
+  next();
+}, inventoryRouter);
+
+// ---------- vacation mode (admin profile) ----------
+
+const vacationJson = (v, req) => ({
+  id: v.id,
+  email: v.email,
+  startDate: dayString(v.start_date),
+  endDate: dayString(v.end_date),
+  startLabel: fmtDayLong(dayString(v.start_date)),
+  endLabel: fmtDayLong(dayString(v.end_date)),
+  state: vacationState(v),
+  link: vacationLink(v.token, req),
+  emailStatus: v.email_status,
+  createdBy: v.created_by,
+  createdAt: fmt(v.created_at),
+  revokedAt: fmt(v.revoked_at),
+});
+
+router.get("/api/vacations", asyncRoute(async (req, res) => {
+  const { rows } = await query("SELECT * FROM vacations ORDER BY created_at DESC, id DESC LIMIT 500");
+  res.json(rows.map((v) => vacationJson(v, req)));
+}));
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const validDay = (d) => DAY_RE.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().startsWith(d);
+
+// Turn on vacation mode: a new link for this email and these dates, emailed
+// to them (copy to the portal mailbox).
+router.post("/api/vacations", asyncRoute(async (req, res) => {
+  const email = text(req.body?.email, 256).toLowerCase();
+  const startDate = text(req.body?.startDate, 10);
+  const endDate = text(req.body?.endDate, 10);
+  const errors = {};
+  if (!email) errors.email = "Enter the email address the link is sent to.";
+  else if (email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) errors.email = "Enter a valid email address.";
+  if (!validDay(startDate)) errors.startDate = "Choose the start date.";
+  if (!validDay(endDate)) errors.endDate = "Choose the end date.";
+  else if (validDay(startDate) && endDate < startDate) errors.endDate = "The end date can't be before the start date.";
+  else if (endDate < todayIst()) errors.endDate = "The end date has already passed.";
+  if (!errors.endDate && validDay(startDate) && (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000 > 366) {
+    errors.endDate = "Keep the vacation to one year or less.";
+  }
+  if (Object.keys(errors).length) throw Object.assign(httpError(400, Object.values(errors)[0]), { errors });
+
+  const token = newToken();
+  const { insertId } = await query(
+    "INSERT INTO vacations (token, email, start_date, end_date, admin_id, created_by) VALUES (?,?,?,?,?,?)",
+    [token, email, startDate, endDate, req.admin.id, req.admin.name],
+  );
+  const emailStatus = await sendVacationLink({
+    email, startDate: fmtDayLong(startDate), endDate: fmtDayLong(endDate), link: vacationLink(token, req),
+  });
+  await query("UPDATE vacations SET email_status = ? WHERE id = ?", [emailStatus, insertId]);
+  const { rows: [v] } = await query("SELECT * FROM vacations WHERE id = ?", [insertId]);
+  res.status(201).json(vacationJson(v, req));
+}));
+
+async function findVacationById(id) {
+  const { rows: [v] } = await query("SELECT * FROM vacations WHERE id = ?", [Number(id) || 0]);
+  if (!v) throw httpError(404, "That vacation doesn't exist.");
+  return v;
+}
+
+// Email the link again.
+router.post("/api/vacations/:id/resend", asyncRoute(async (req, res) => {
+  const v = await findVacationById(req.params.id);
+  const state = vacationState(v);
+  if (state === "REVOKED" || state === "EXPIRED") throw httpError(409, `This link is ${state.toLowerCase()}; it can't be sent again.`);
+  const emailStatus = await sendVacationLink({
+    email: v.email, startDate: fmtDayLong(dayString(v.start_date)), endDate: fmtDayLong(dayString(v.end_date)), link: vacationLink(v.token, req),
+  });
+  await query("UPDATE vacations SET email_status = ? WHERE id = ?", [emailStatus, v.id]);
+  res.json(vacationJson({ ...v, email_status: emailStatus }, req));
+}));
+
+// Turn a link off before its end date (signs out anyone using it).
+router.post("/api/vacations/:id/revoke", asyncRoute(async (req, res) => {
+  const v = await findVacationById(req.params.id);
+  if (!v.revoked_at) {
+    await query("UPDATE vacations SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ?", [v.id]);
+    await query("DELETE FROM vacation_sessions WHERE vacation_id = ?", [v.id]);
+  }
+  res.json(vacationJson(await findVacationById(v.id), req));
+}));
+
 // ---------- job cards ----------
 
 router.get("/api/job-cards", asyncRoute(async (req, res) => {
@@ -378,9 +508,10 @@ router.get("/api/job-cards", asyncRoute(async (req, res) => {
   if (SECTIONS.some((s) => s.value === section)) { where.push("jc.section = ?"); args.push(section); }
 
   const status = text(req.query.status, 16);
-  if (status === "open") { where.push("jc.status <> ?"); args.push(STATUS.CLOSED); }
-  else if (status === "unassigned") { where.push("jc.technician_id IS NULL AND jc.status <> ?"); args.push(STATUS.CLOSED); }
+  if (status === "open") { where.push("jc.status NOT IN (?, ?)"); args.push(STATUS.CLOSED, STATUS.REJECTED); }
+  else if (status === "unassigned") { where.push("jc.technician_id IS NULL AND jc.status NOT IN (?, ?)"); args.push(STATUS.CLOSED, STATUS.REJECTED); }
   else if (status === "closed") { where.push("jc.status = ?"); args.push(STATUS.CLOSED); }
+  else if (status === "rejected") { where.push("jc.status = ?"); args.push(STATUS.REJECTED); }
 
   const q = text(req.query.q);
   if (q) {
@@ -447,6 +578,13 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
     arn: jc.arn,
     status: jc.status,
     closed: jc.status === STATUS.CLOSED,
+    rejected: jc.status === STATUS.REJECTED,
+    // A job card can be rejected until material is issued against it.
+    canReject: jc.status === STATUS.SUBMITTED || jc.status === STATUS.TECHNICIAN_ASSIGNED,
+    rejection: jc.rejected_at
+      ? { reason: REJECTION_REASONS[jc.rejection_reason] ?? jc.rejection_reason, remarks: jc.rejection_remarks, by: jc.rejected_by, at: fmt(jc.rejected_at) }
+      : null,
+    rejectionReasons: Object.entries(REJECTION_REASONS).map(([value, label]) => ({ value, label })),
     section: jc.section,
     sectionLabel: sectionLabel(jc.section),
     indentor: `${jc.first_name} ${jc.last_name}`,
@@ -498,6 +636,7 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     );
     if (!jc) throw httpError(404, "Job card not found.");
     if (jc.status === STATUS.CLOSED) throw httpError(409, "This job card is already closed.");
+    if (jc.status === STATUS.REJECTED) throw httpError(409, "This job card was rejected.");
 
     const load = async (ids) => (await tx.query(
       `SELECT id, name, phone, mobile, contact_display, amc_name, section, role, parent_id, telegram_user_id
@@ -574,6 +713,54 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     );
   }
   res.json({ ...result, telegramAlerts });
+}));
+
+// Reject a job card (duplicate, wrong section, or on the indentor's request).
+// Assigned technicians are taken off it (and told on Telegram) and the
+// indentor gets an email with the reason and the admin's remarks.
+router.post("/api/job-cards/:arn/reject", asyncRoute(async (req, res) => {
+  const arn = arnFromParam(req.params.arn);
+  const reasonKey = text(req.body?.reason, 32);
+  const remarks = text(req.body?.remarks, 2001);
+  if (!REJECTION_REASONS[reasonKey]) {
+    throw Object.assign(httpError(400, "Choose the reason for rejection."), { errors: { reason: "Choose the reason for rejection." } });
+  }
+  if (remarks.length > 2000) {
+    throw Object.assign(httpError(400, "Keep the remarks under 2000 characters."), { errors: { remarks: "Keep the remarks under 2000 characters." } });
+  }
+  const { jc, removed } = await withTransaction(async (tx) => {
+    const { rows: [jc] } = await tx.query(
+      "SELECT id, arn, status, email, first_name, last_name, technician_id FROM job_cards WHERE arn = ? FOR UPDATE",
+      [arn],
+    );
+    if (!jc) throw httpError(404, "Job card not found.");
+    if (jc.status === STATUS.REJECTED) throw httpError(409, "This job card was already rejected.");
+    if (jc.status !== STATUS.SUBMITTED && jc.status !== STATUS.TECHNICIAN_ASSIGNED) {
+      throw httpError(409, `A job card can't be rejected once it is "${jc.status}".`);
+    }
+    const before = await techniciansOfJob(jc.id, (sql, a) => tx.query(sql, a));
+    const ids = new Set(before.map((t) => t.id));
+    if (!before.length && jc.technician_id) ids.add(jc.technician_id);
+    const { rows: removed } = ids.size
+      ? await tx.query(`SELECT telegram_user_id FROM technician_accounts WHERE id IN (${[...ids].map(() => "?").join(",")})`, [...ids])
+      : { rows: [] };
+    await tx.query("DELETE FROM job_card_technicians WHERE job_card_id = ?", [jc.id]);
+    await tx.query(
+      `UPDATE job_cards
+          SET status = ?, rejected_at = UTC_TIMESTAMP(3), rejection_reason = ?, rejection_remarks = ?, rejected_by = ?,
+              technician_id = NULL, technician_name = NULL, technician_phone = NULL, technician_amc_name = NULL,
+              updated_at = UTC_TIMESTAMP(3)
+        WHERE id = ?`,
+      [STATUS.REJECTED, reasonKey, remarks || null, req.admin.name, jc.id],
+    );
+    return { jc, removed };
+  });
+  for (const r of removed) if (r.telegram_user_id) await sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn));
+  notifyRejected(
+    { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name },
+    { reason: REJECTION_REASONS[reasonKey], remarks },
+  );
+  res.json({ status: STATUS.REJECTED, message: `${jc.arn} was rejected. The indentor has been emailed.` });
 }));
 
 // ---------- protected files ----------
@@ -710,7 +897,7 @@ router.get("/api/ac-units/:sr/history.pdf", asyncRoute(async (req, res) => {
        FROM job_cards WHERE crew_serial_number = ? ORDER BY created_at DESC`,
     [ac.crew_serial_number],
   );
-  const file = `service-history-${ac.crew_serial_number.replace(/\//g, "-")}.pdf`;
+  const file = `ac-data-${ac.crew_serial_number.replace(/\//g, "-")}.pdf`;
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${file}"` });
   serviceHistoryPdf(ac, jobs).pipe(res);
 }));

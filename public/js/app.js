@@ -54,6 +54,12 @@ import { openQrScanner } from "/js/qr-scan.js";
         <div><span class="label">${names.length > 1 ? "Technicians" : "Technician"}:</span> ${names.join(", ") || "—"}</div>
       </div>`;
     }
+    if (step.key === "rejected") {
+      return `<div class="step-details">
+        <div><span class="label">Reason:</span> ${esc(d.reason) || "—"}</div>
+        ${d.remarks ? `<div><span class="label">Remarks:</span> ${esc(d.remarks)}</div>` : ""}
+      </div>`;
+    }
     if (step.key === "material") {
       return `<div class="step-details">
         <div><span class="label">Materials:</span> ${esc(d.materials) || "—"}</div>
@@ -91,7 +97,7 @@ import { openQrScanner } from "/js/qr-scan.js";
     return `
       <div class="status-head">
         <h3>${esc(d.section)}</h3>
-        <span class="pill ${d.steps[3].done ? "pill-done" : ""}">${esc(d.status)}</span>
+        <span class="pill ${d.rejected ? "pill-err" : d.steps[3]?.done ? "pill-done" : ""}">${esc(d.status)}</span>
       </div>
       <ol class="stepper job-stepper" aria-label="Job card progress">${stepper}</ol>
       <div class="table-responsive">

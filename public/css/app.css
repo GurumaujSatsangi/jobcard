@@ -640,3 +640,14 @@
 .driver-popover.jc-tour .driver-popover-arrow-side-right.driver-popover-arrow { border-right-color: var(--surface); }
 .driver-popover.jc-tour .driver-popover-arrow-side-top.driver-popover-arrow { border-top-color: var(--surface); }
 .driver-popover.jc-tour .driver-popover-arrow-side-bottom.driver-popover-arrow { border-bottom-color: var(--surface); }
+
+/* Vacation mode link page */
+/* (not layered, so it wins over Bootstrap link colours) */
+.vac-tabs { display: flex; flex-wrap: wrap; gap: .4rem; }
+.vac-tab { display: inline-flex; align-items: center; gap: .4rem; padding: .4rem .8rem; border: 1px solid var(--line); border-radius: 999px; font-size: 14px; color: inherit; text-decoration: none; }
+.vac-tab.is-active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.vac-count { font-size: 12px; padding: 0 .45rem; border-radius: 999px; background: var(--surface-alt); color: var(--text-muted); }
+.vac-tab.is-active .vac-count { background: rgba(255,255,255,.2); color: #fff; }
+.vac-table td { vertical-align: top; font-size: 14px; }
+.vac-desc { min-width: 16rem; white-space: pre-line; }
+.vac-list td { vertical-align: top; }

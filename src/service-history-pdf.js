@@ -1,7 +1,8 @@
-// Service history of one AC (A4, black and white): AC details on top, then a
-// table of every job card for it. Generated on request; nothing is stored.
+// "Export Data" for one AC (A4, black and white): all of the AC's details on
+// the first page(s), then the service history, a table of every job card for it. Generated on request; nothing is stored.
 import path from "node:path";
 import PDFDocument from "pdfkit";
+import { AC_FIELDS } from "./ac-fields.js";
 
 const LOGO = path.resolve("public", "img", "logo-bw.png");
 const INK = "#000000";
@@ -13,6 +14,14 @@ const M = 40;
 
 const fmtDay = (d) => (d ? new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric" }) : "—");
 const fmtDateTime = (d) => (d ? new Date(d).toLocaleDateString("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric" }) : null);
+// An AC column's value as printed (dates, Yes/No, money).
+function acValue(field, v) {
+  if (v === null || v === undefined || v === "") return null;
+  if (field.type === "date") return fmtDay(v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10));
+  if (field.type === "yesno") return Number(v) === 1 ? "Yes" : Number(v) === 0 ? "No" : String(v);
+  if (field.type === "money") return Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return String(v);
+}
 const val = (v) => (v === null || v === undefined || v === "" ? "—" : String(v));
 
 /**
@@ -24,7 +33,7 @@ export function serviceHistoryPdf(ac, jobs) {
     size: "A4",
     margins: { top: M, bottom: 46, left: M, right: M },
     bufferPages: true, // so "Page x of y" can be added at the end
-    info: { Title: `Service history ${ac.crew_serial_number}`, Author: "IACS Workshop Online Job Card System" },
+    info: { Title: `AC data ${ac.crew_serial_number}`, Author: "IACS Workshop Online Job Card System" },
   });
   const W = doc.page.width;
   const contentW = W - M * 2;
@@ -40,48 +49,56 @@ export function serviceHistoryPdf(ac, jobs) {
   y += 58;
   doc.moveTo(M, y).lineTo(W - M, y).lineWidth(2).strokeColor(INK).stroke();
   y += 12;
-  doc.font("Helvetica-Bold").fontSize(15).fillColor(INK).text("Service History", M, y, { width: contentW, align: "center" });
+  doc.font("Helvetica-Bold").fontSize(15).fillColor(INK).text("AC Details", M, y, { width: contentW, align: "center" });
   y += 20;
   doc.font("Helvetica").fontSize(10.5).fillColor(INK).text(ac.crew_serial_number, M, y, { width: contentW, align: "center" });
   y += 24;
 
-  // ---- AC details: 2 label/value pairs per row, bordered ----
-  doc.font("Helvetica-Bold").fontSize(10.5).fillColor(INK).text("Air Conditioner Details", M, y);
-  y += 16;
-  const amcDates = ac.amc_start_date || ac.amc_end_date ? `${fmtDay(ac.amc_start_date)} to ${fmtDay(ac.amc_end_date)}` : "—";
-  const details = [
-    ["CREW Serial Number", ac.crew_serial_number],
-    ["Brand", ac.brand],
-    ["Type / Capacity", [ac.ac_type, ac.capacity_tr && `${ac.capacity_tr} Ton`].filter(Boolean).join(", ")],
-    ["School / Department / Section / Unit", ac.school],
-    ["Faculty / Staff / In-charge", ac.in_charge],
-    ["Room No.", ac.room_number],
-    ["AMC", ac.amc],
-    ["AMC Work Order No.", ac.amc_work_order_no],
-    ["AMC Period", amcDates],
-    ["Warranty", ac.under_warranty === 1 ? `Yes${ac.warranty_end_date ? `, until ${fmtDay(ac.warranty_end_date)}` : ""}` : ac.under_warranty === 0 ? "No" : null],
-  ];
+  // ---- AC details: every column of the AC record, grouped as in the AC
+  // form, 2 label/value pairs per row, bordered. Takes the first page (or two).
   const colW = contentW / 2;
   const labelW = 0.42 * colW;
-  doc.fontSize(8.6);
-  for (let i = 0; i < details.length; i += 2) {
-    const pair = details.slice(i, i + 2);
-    const heights = pair.map(([l, v]) => Math.max(
-      doc.font("Helvetica-Bold").heightOfString(l, { width: labelW - 10 }),
-      doc.font("Helvetica").heightOfString(val(v), { width: colW - labelW - 10 }),
-    ));
-    const h = Math.max(...heights) + 10;
-    pair.forEach(([l, v], j) => {
-      const x = M + j * colW;
-      doc.rect(x, y, labelW, h).fill(ZEBRA);
-      doc.rect(x, y, colW, h).lineWidth(0.6).strokeColor(LINE).stroke();
-      doc.moveTo(x + labelW, y).lineTo(x + labelW, y + h).lineWidth(0.6).strokeColor(LINE).stroke();
-      doc.fillColor(INK).font("Helvetica-Bold").fontSize(8.6).text(l, x + 5, y + 5, { width: labelW - 10 });
-      doc.font("Helvetica").text(val(v), x + labelW + 5, y + 5, { width: colW - labelW - 10 });
-    });
-    y += h;
+  const groups = [{ title: "Identification", rows: [["CREW Serial Number", ac.crew_serial_number]] }];
+  for (const field of AC_FIELDS) {
+    let g = groups.find((x) => x.title === field.group);
+    if (!g) groups.push(g = { title: field.group, rows: [] });
+    g.rows.push([field.label.replace("(₹)", "(Rs.)"), acValue(field, ac[field.key])]);
   }
-  y += 22;
+  for (const g of groups) {
+    const firstH = 34;
+    if (y + 16 + firstH > bottomLimit) { doc.addPage(); y = M; }
+    doc.font("Helvetica-Bold").fontSize(10.5).fillColor(INK).text(g.title, M, y);
+    y += 16;
+    for (let i = 0; i < g.rows.length; i += 2) {
+      const pair = g.rows.slice(i, i + 2);
+      doc.fontSize(8.6);
+      const heights = pair.map(([l, v]) => Math.max(
+        doc.font("Helvetica-Bold").heightOfString(l, { width: labelW - 10 }),
+        doc.font("Helvetica").heightOfString(val(v), { width: colW - labelW - 10 }),
+      ));
+      const h = Math.max(...heights) + 10;
+      if (y + h > bottomLimit) { doc.addPage(); y = M; }
+      pair.forEach(([l, v], j) => {
+        const x = M + j * colW;
+        doc.rect(x, y, labelW, h).fill(ZEBRA);
+        doc.rect(x, y, colW, h).lineWidth(0.6).strokeColor(LINE).stroke();
+        doc.moveTo(x + labelW, y).lineTo(x + labelW, y + h).lineWidth(0.6).strokeColor(LINE).stroke();
+        doc.fillColor(INK).font("Helvetica-Bold").fontSize(8.6).text(l, x + 5, y + 5, { width: labelW - 10 });
+        doc.font("Helvetica").text(val(v), x + labelW + 5, y + 5, { width: colW - labelW - 10 });
+      });
+      if (pair.length === 1) doc.rect(M + colW, y, colW, h).lineWidth(0.6).strokeColor(LINE).stroke();
+      y += h;
+    }
+    y += 14;
+  }
+
+  // The service history starts on its own page.
+  doc.addPage();
+  y = M;
+  doc.font("Helvetica-Bold").fontSize(15).fillColor(INK).text("Service History", M, y, { width: contentW, align: "center" });
+  y += 20;
+  doc.font("Helvetica").fontSize(10.5).fillColor(INK).text(ac.crew_serial_number, M, y, { width: contentW, align: "center" });
+  y += 26;
 
   // ---- Job card table ----
   doc.font("Helvetica-Bold").fontSize(10.5).fillColor(INK)

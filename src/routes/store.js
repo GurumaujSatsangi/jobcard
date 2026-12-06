@@ -23,6 +23,10 @@ import { verifyStore, startSession, endSession, getStoreUser, requireStore } fro
 import { sameOriginOnly } from "../auth/session-auth.js";
 
 const router = Router();
+// Inventory API (items, keytags, purchases). Mounted at /store/api here and at
+// /admin/api/inventory in the admin panel (which also gets "edit quantity").
+export const inventoryRouter = Router();
+const inv = inventoryRouter;
 router.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
 router.use(sameOriginOnly);
 
@@ -72,6 +76,7 @@ router.post("/logout", asyncRoute(async (req, res) => {
 }));
 
 router.use(requireStore);
+router.use("/api", inv);
 
 router.get("/", (_req, res) => res.render("store/dashboard", { title: "Store", hideNotice: true, STORE_UNITS }));
 
@@ -139,13 +144,13 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
 
 // Inventory for the item picker (active items; search is done in the browser,
 // ?q= is also supported for large lists).
-router.get("/api/items", asyncRoute(async (req, res) => {
+inv.get("/items", asyncRoute(async (req, res) => {
   const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   const { rows } = await query(
     `SELECT id, item_code, item_name, make, unit, decimal_allowed, quantity FROM inventory_items
       WHERE active = 1 ${q ? "AND (item_code LIKE ? OR item_name LIKE ?)" : ""}
-      ORDER BY item_name LIMIT 2000`,
+      ORDER BY item_code LIMIT 2000`,
     q ? [like, like] : [],
   );
   res.json(rows.map(itemJson));
@@ -176,7 +181,7 @@ function readItem(body, { makeRequired }) {
 }
 
 // Register a new item. The item code is assigned automatically (next 6-digit number).
-router.post("/api/items", asyncRoute(async (req, res) => {
+inv.post("/items", asyncRoute(async (req, res) => {
   const { name, make, unit } = readItem(req.body, { makeRequired: true });
   const id = await withTransaction(async (tx) => {
     const code = await nextItemCode(tx);
@@ -191,7 +196,7 @@ router.post("/api/items", asyncRoute(async (req, res) => {
 }));
 
 // Edit an item's description, unit and make (the code never changes).
-router.put("/api/items/:id", asyncRoute(async (req, res) => {
+inv.put("/items/:id", asyncRoute(async (req, res) => {
   const item = await findItem(req.params.id);
   const { name, make, unit } = readItem(req.body, { makeRequired: false });
   // An item whose stock has decimals keeps allowing decimal quantities, even
@@ -207,7 +212,7 @@ router.put("/api/items/:id", asyncRoute(async (req, res) => {
 // ---------- barcode keytags ----------
 
 // One item's keytag as a PNG download.
-router.get("/api/items/:id/keytag.png", asyncRoute(async (req, res) => {
+inv.get("/items/:id/keytag.png", asyncRoute(async (req, res) => {
   const item = await findItem(req.params.id);
   const png = await itemBarcodePng(item.item_code);
   res.set({
@@ -218,7 +223,7 @@ router.get("/api/items/:id/keytag.png", asyncRoute(async (req, res) => {
 }));
 
 // Several keytags on A4 sheet(s). POSTed from a form (the id list can be long).
-router.post("/api/keytags.pdf", asyncRoute(async (req, res) => {
+inv.post("/keytags.pdf", asyncRoute(async (req, res) => {
   const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 2000);
   if (!ids.length) throw httpError(400, "Select at least one item.");
   const { rows } = await query(
@@ -237,7 +242,7 @@ async function findItem(id) {
 }
 
 // One item with its purchase records (newest first).
-router.get("/api/items/:id", asyncRoute(async (req, res) => {
+inv.get("/items/:id", asyncRoute(async (req, res) => {
   const item = await findItem(req.params.id);
   const { rows } = await query("SELECT * FROM inventory_purchases WHERE item_id = ? ORDER BY created_at DESC, id DESC", [item.id]);
   res.json({
@@ -250,8 +255,8 @@ router.get("/api/items/:id", asyncRoute(async (req, res) => {
       remarks: p.remarks,
       addedBy: p.added_by_name,
       addedAt: fmt(p.created_at),
-      poFile: p.po_file ? `/store/api/purchases/${p.id}/po` : p.po_url || null,
-      invoiceFile: p.invoice_file ? `/store/api/purchases/${p.id}/invoice` : p.invoice_url || null,
+      poFile: p.po_file ? `${req.baseUrl}/purchases/${p.id}/po` : p.po_url || null,
+      invoiceFile: p.invoice_file ? `${req.baseUrl}/purchases/${p.id}/invoice` : p.invoice_url || null,
     })),
   });
 }));
@@ -275,7 +280,7 @@ const uploaded = (req) => Object.values(req.files ?? {}).flat();
 const removeUploads = (req) => Promise.all(uploaded(req).map((f) => fs.promises.unlink(f.path).catch(() => {})));
 
 // Add a purchase record: stock goes up by the quantity.
-router.post("/api/items/:id/purchases", (req, res, next) => {
+inv.post("/items/:id/purchases", (req, res, next) => {
   purchaseUpload(req, res, async (uploadErr) => {
     try {
       if (uploadErr) {
@@ -340,7 +345,7 @@ router.post("/api/items/:id/purchases", (req, res, next) => {
 });
 
 // View a purchase document.
-router.get("/api/purchases/:id/:kind", asyncRoute(async (req, res) => {
+inv.get("/purchases/:id/:kind", asyncRoute(async (req, res) => {
   const k = { po: "po_file", invoice: "invoice_file" }[req.params.kind];
   if (!k) throw httpError(404, "File not found.");
   const { rows: [p] } = await query("SELECT * FROM inventory_purchases WHERE id = ?", [Number(req.params.id) || 0]);
@@ -356,7 +361,7 @@ router.get("/api/purchases/:id/:kind", asyncRoute(async (req, res) => {
 }));
 
 // PDF: every ARN this item was issued to.
-router.get("/api/items/:id/issues.pdf", asyncRoute(async (req, res) => {
+inv.get("/items/:id/issues.pdf", asyncRoute(async (req, res) => {
   const item = await findItem(req.params.id);
   const { rows } = await query(
     `SELECT jc.arn, mi.issued_at, mii.quantity, mii.unit, mi.mr_slip_no,

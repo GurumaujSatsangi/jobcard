@@ -148,7 +148,7 @@ const alertNote = (status, asHtml = true) => {
 };
 
 const statusPill = (s) =>
-  `<span class="pill ${/CLOSED/.test(s) ? "pill-done" : ""}">${esc(s)}</span>`;
+  `<span class="pill ${/CLOSED/.test(s) ? "pill-done" : /REJECTED/.test(s) ? "pill-err" : ""}">${esc(s)}</span>`;
 
 /* ================= Job cards ================= */
 {
@@ -172,7 +172,7 @@ const statusPill = (s) =>
       // "Receipt" (the printable job card) is enabled once a technician is assigned.
       render: (j, i) => `<span class="row-actions">
         ${receiptButton(j.receiptUrl, "btn-sm")}
-        <button type="button" class="btn btn-outline theme-primary btn-sm" data-row="${i}">${j.technician || /CLOSED/.test(j.status) ? "View" : "Assign"}</button>
+        <button type="button" class="btn btn-outline theme-primary btn-sm" data-row="${i}">${j.technician || /CLOSED|REJECTED/.test(j.status) ? "View" : "Assign"}</button>
       </span>`,
       onClick: (j) => openJob(j.arn),
     },
@@ -206,6 +206,7 @@ const statusPill = (s) =>
         : "Not assigned yet"],
       j.materials && ["Materials issued", `${esc(j.materials)}<div class="small text-muted-2">${dash(j.materialIssuedAt)}</div>`],
       j.closedAt && ["Closed", dash(j.closedAt)],
+      j.rejection && ["Rejected", `<strong>${esc(j.rejection.reason)}</strong>${j.rejection.remarks ? `<div>${esc(j.rejection.remarks)}</div>` : ""}<div class="small text-muted-2">${esc(j.rejection.by)} · ${dash(j.rejection.at)}</div>`],
       ["Files", j.files.length
         ? j.files.map((f) => `<div><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a> <span class="small text-muted-2">${esc(f.kind)} · ${f.sizeKb} KB</span></div>`).join("")
         : "None"],
@@ -230,7 +231,7 @@ const statusPill = (s) =>
       <div class="table-responsive mb-6"><table class="kv-table"><tbody>
         ${rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${v}</td></tr>`).join("")}
       </tbody></table></div>
-      ${j.closed ? "" : `
+      ${j.closed || j.rejected ? "" : `
       <form class="assign-box" data-assign novalidate>
         <div class="flash flash-err" data-form-error role="alert" hidden></div>
         <fieldset>
@@ -242,7 +243,49 @@ const statusPill = (s) =>
           : '<p class="text-muted-2 mb-0">No active technicians in this section yet.</p>'}
         </fieldset>
         <div class="flash flash-ok mt-3" data-ok hidden></div>
-      </form>`}`;
+      </form>`}
+      ${j.canReject ? `
+      <form class="assign-box reject-box mt-5" data-reject novalidate>
+        <div class="flash flash-err" data-form-error role="alert" hidden></div>
+        <fieldset>
+          <legend class="form-label">Reject this job card</legend>
+          <div class="choice-list">
+            ${j.rejectionReasons.map((r, i) => `
+            <label class="choice" for="rejReason-${i}">
+              <input class="radio" type="radio" name="reason" id="rejReason-${i}" value="${esc(r.value)}" required>
+              <span>${esc(r.label)}</span>
+            </label>`).join("")}
+          </div>
+          <div class="invalid-feedback" data-for="reason"></div>
+          <div class="field mt-3">
+            <label class="form-label" for="rejRemarks">Remarks</label>
+            <textarea class="form-control" id="rejRemarks" name="remarks" rows="3" maxlength="2000" placeholder="Shown to the indentor in the email"></textarea>
+            <div class="invalid-feedback" data-for="remarks"></div>
+          </div>
+          <p class="small text-muted-2 mb-3">The indentor gets an email with the reason and your remarks.${hasTech ? " The assigned technicians are taken off this job card." : ""}</p>
+          <button type="submit" class="btn btn-outline theme-danger"><i class="bi bi-x-circle" aria-hidden="true"></i> Reject job card</button>
+        </fieldset>
+      </form>` : ""}`;
+
+    const rejectForm = $("[data-reject]", detail);
+    rejectForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearFormError(rejectForm);
+      const reason = $("input[name=reason]:checked", rejectForm)?.value;
+      if (!reason) return showFormError(rejectForm, { message: "Choose the reason for rejection.", errors: { reason: "Choose the reason for rejection." } });
+      if (!confirm(`Reject ${j.arn}? The indentor will be emailed. This can't be undone.`)) return;
+      const btn = $("button[type=submit]", rejectForm);
+      setBusy(btn, true, "Rejecting…");
+      try {
+        const out = await api(`/admin/api/job-cards/${arnPath(j.arn)}/reject`, { method: "POST", body: { reason, remarks: $("#rejRemarks").value } });
+        await openJob(j.arn);
+        detail.insertAdjacentHTML("afterbegin", `<div class="flash flash-ok mb-4" role="status"><i class="bi bi-check-circle"></i><span>${esc(out.message)}</span></div>`);
+        list.reload();
+      } catch (err) {
+        setBusy(btn, false);
+        showFormError(rejectForm, err);
+      }
+    });
 
     const form = $("[data-assign]", detail);
     // Child checked -> its parent is checked too; parent unchecked -> its children too.
@@ -338,7 +381,7 @@ const statusPill = (s) =>
         <a class="btn btn-subtle theme-secondary btn-sm" href="/admin/api/ac-units/${a.sr_no}/keytag.pdf" target="_blank" rel="noopener"
            title="Printable keytag with QR code for ${esc(a.crew_serial_number)}"><i class="bi bi-qr-code" aria-hidden="true"></i> Keytag</a>
         <a class="btn btn-subtle theme-secondary btn-sm" href="/admin/api/ac-units/${a.sr_no}/history.pdf" target="_blank" rel="noopener"
-           title="Service history PDF for ${esc(a.crew_serial_number)}"><i class="bi bi-clock-history" aria-hidden="true"></i> View service history</a>
+           title="PDF of all details and the service history of ${esc(a.crew_serial_number)}"><i class="bi bi-file-earmark-arrow-down" aria-hidden="true"></i> Export Data</a>
         <button type="button" class="btn btn-outline theme-primary btn-sm" data-row="${i}">Edit</button>
       </span>`,
       onClick: (a) => openForm(a.sr_no),

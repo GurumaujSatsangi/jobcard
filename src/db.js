@@ -580,6 +580,76 @@ export async function initDb() {
     await query("ALTER TABLE inventory_items ADD COLUMN make VARCHAR(120) AFTER item_name");
   }
 
+  // Admin stock corrections ("edit quantity"), kept as an audit trail.
+  await query(
+    `CREATE TABLE IF NOT EXISTS inventory_adjustments (
+       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       item_id       INT UNSIGNED NOT NULL,
+       old_quantity  DECIMAL(14,3) NOT NULL,
+       new_quantity  DECIMAL(14,3) NOT NULL,
+       reason        VARCHAR(500) NULL,
+       admin_id      INT UNSIGNED NULL,
+       admin_name    VARCHAR(255) NOT NULL,
+       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+       KEY inventory_adjustments_item_idx (item_id),
+       CONSTRAINT inventory_adjustments_item_fk FOREIGN KEY (item_id) REFERENCES inventory_items (id)
+     ) ${TABLE_OPTS}`,
+  );
+
+  // Job cards rejected by an admin (duplicate, wrong section, indentor's request).
+  if (!(await columnExists("job_cards", "rejected_at"))) {
+    await query(
+      `ALTER TABLE job_cards
+         ADD COLUMN rejected_at DATETIME(3) NULL,
+         ADD COLUMN rejection_reason VARCHAR(32) NULL,
+         ADD COLUMN rejection_remarks TEXT NULL,
+         ADD COLUMN rejected_by VARCHAR(255) NULL`,
+    );
+  }
+
+  // Vacation mode: a temporary link (one per vacation) that shows all job
+  // cards submitted between two dates. Opening it needs an email OTP; a
+  // verified visitor gets a one-hour session.
+  await query(
+    `CREATE TABLE IF NOT EXISTS vacations (
+       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       token         CHAR(43)     NOT NULL,
+       email         VARCHAR(255) NOT NULL,
+       start_date    DATE         NOT NULL,
+       end_date      DATE         NOT NULL,
+       admin_id      INT UNSIGNED NULL,
+       created_by    VARCHAR(255) NOT NULL,
+       email_status  VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
+       revoked_at    DATETIME(3)  NULL,
+       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+       UNIQUE KEY vacations_token_uq (token)
+     ) ${TABLE_OPTS}`,
+  );
+  await query(
+    `CREATE TABLE IF NOT EXISTS vacation_otps (
+       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       vacation_id   INT UNSIGNED NOT NULL,
+       code_hash     CHAR(64)     NOT NULL,
+       attempts      TINYINT UNSIGNED NOT NULL DEFAULT 0,
+       expires_at    DATETIME(3)  NOT NULL,
+       used_at       DATETIME(3)  NULL,
+       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+       KEY vacation_otps_vac_idx (vacation_id),
+       CONSTRAINT vacation_otps_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
+     ) ${TABLE_OPTS}`,
+  );
+  await query(
+    `CREATE TABLE IF NOT EXISTS vacation_sessions (
+       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       vacation_id   INT UNSIGNED NOT NULL,
+       token_hash    CHAR(64)     NOT NULL,
+       expires_at    DATETIME(3)  NOT NULL,
+       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+       UNIQUE KEY vacation_sessions_token_uq (token_hash),
+       CONSTRAINT vacation_sessions_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
+     ) ${TABLE_OPTS}`,
+  );
+
   // The first version of ac_units had only a few columns. `npm run import:ac`
   // upgrades it; until then, warn instead of failing later with odd SQL errors.
   if (await acUnitsNeedsUpgrade()) {

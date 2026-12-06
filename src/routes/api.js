@@ -9,7 +9,7 @@ import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import { notifySubmitted } from "../mailer.js";
 import { techniciansOfJob } from "../assignments.js";
 import {
-  SECTIONS, AC_ITEM_TYPES, STATUS, isAllowedEmail, emailRuleText, sectionLabel, itemTypeLabel, normalizeCrewSerial,
+  SECTIONS, AC_ITEM_TYPES, STATUS, REJECTION_REASONS, isAllowedEmail, emailRuleText, sectionLabel, itemTypeLabel, normalizeCrewSerial,
   arnFor, arnFromParam,
 } from "../constants.js";
 
@@ -142,8 +142,8 @@ router.get("/ac/:crew", async (req, res, next) => {
       return res.status(404).json({ error: "No Air Conditioner found for this CREW Serial Number." });
     }
     const active = await query(
-      "SELECT arn FROM job_cards WHERE crew_serial_number = ? AND status <> ? LIMIT 1",
-      [rows[0].crew_serial_number, STATUS.CLOSED],
+      "SELECT arn FROM job_cards WHERE crew_serial_number = ? AND status NOT IN (?, ?) LIMIT 1",
+      [rows[0].crew_serial_number, STATUS.CLOSED, STATUS.REJECTED],
     );
     res.json({ ac: acView(rows[0]), activeArn: active.rows[0]?.arn ?? null });
   } catch (err) {
@@ -211,6 +211,17 @@ router.get("/job-cards/:arn", async (req, res, next) => {
       },
       { key: "closed", title: "Application Closed", at: ts(jc.closed_at) },
     ].map((s) => ({ ...s, done: Boolean(s.at) }));
+    // A rejected job card: the steps it reached, then "Application Rejected".
+    const rejected = jc.status === STATUS.REJECTED;
+    if (rejected) {
+      steps.splice(0, steps.length, ...steps.filter((s) => s.done && s.key !== "closed"), {
+        key: "rejected",
+        title: "Application Rejected",
+        at: ts(jc.rejected_at),
+        done: true,
+        details: { reason: REJECTION_REASONS[jc.rejection_reason] ?? jc.rejection_reason, remarks: jc.rejection_remarks },
+      });
+    }
 
     res.json({
       arn: jc.arn,
@@ -221,6 +232,7 @@ router.get("/job-cards/:arn", async (req, res, next) => {
       labInCharge: jc.lab_in_charge,
       description: jc.description,
       status: jc.status,
+      rejected,
       steps,
     });
   } catch (err) {
@@ -330,8 +342,8 @@ router.post("/job-cards", (req, res, next) => {
             throw Object.assign(new Error("Invalid CREW Serial Number."), { status: 400, field: "crewSerialNumber" });
           }
           const active = await tx.query(
-            "SELECT arn FROM job_cards WHERE crew_serial_number = ? AND status <> ? LIMIT 1",
-            [data.crewSerialNumber, STATUS.CLOSED],
+            "SELECT arn FROM job_cards WHERE crew_serial_number = ? AND status NOT IN (?, ?) LIMIT 1",
+            [data.crewSerialNumber, STATUS.CLOSED, STATUS.REJECTED],
           );
           if (active.rowCount) {
             throw Object.assign(

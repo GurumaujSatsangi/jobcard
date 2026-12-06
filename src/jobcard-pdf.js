@@ -109,7 +109,8 @@ export function jobCardPdf(jc) {
       const v = val(f.value);
       doc.font(f.bold ? "Helvetica-Bold" : "Helvetica").fontSize(9.4);
       const maxH = (f.maxLines ?? 2) * 11.5; // long values are cut with "…" so the page never overflows
-      const vh = Math.min(doc.heightOfString(v, { width: w }), maxH);
+      // minLines keeps room on the page even for a short value (e.g. Glass Blowing work details).
+      const vh = Math.max(Math.min(doc.heightOfString(v, { width: w }), maxH), (f.minLines ?? 0) * 11.5);
       text(v, x, y + 9.5, { size: 9.4, font: f.bold ? "Helvetica-Bold" : "Helvetica", width: w, height: maxH, ellipsis: true });
       tallest = Math.max(tallest, 9.5 + vh);
       x += COL * (f.span ?? 1);
@@ -130,7 +131,8 @@ export function jobCardPdf(jc) {
     { label: hasAc ? "Room No." : "Room / Lab No.", value: hasAc ? jc.ac_room_number : jc.room_number },
   ]);
   fieldRow([
-    { label: "Details of Work", value: jc.description, span: hasAc ? 2 : 3, maxLines: 3 },
+    // Glass Blowing work is described in detail (sizes, quantities), so it gets more room.
+    { label: "Details of Work", value: jc.description, span: hasAc ? 2 : 3, ...(jc.section === "GLASS_BLOWING" ? { maxLines: 12, minLines: 8 } : { maxLines: 3 }) },
     ...(hasAc ? [{ label: "CREW Serial Number", value: jc.crew_serial_number, bold: true }] : []),
   ]);
 

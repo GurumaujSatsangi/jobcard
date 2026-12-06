@@ -1,0 +1,103 @@
+<%- include("partials/head") %>
+<%- include("partials/header", { hideNotice: true }) %>
+
+<main class="flex-grow-1 page">
+  <div class="container">
+  <% if (mode === "list") { %>
+    <div class="page-head d-flex flex-wrap align-items-end justify-content-between gap-3">
+      <div>
+        <h1>Job card applications</h1>
+        <p>Vacation mode &middot; submitted from <strong><%= startDate %></strong> to <strong><%= endDate %></strong> &middot; all sections</p>
+      </div>
+      <form method="post" action="/vacation/<%= token %>/logout" class="m-0">
+        <span class="small text-muted-2 me-2">Session ends <%= sessionEnds %></span>
+        <button type="submit" class="btn btn-subtle theme-secondary btn-sm"><i class="bi bi-box-arrow-right" aria-hidden="true"></i> Sign out</button>
+      </form>
+    </div>
+
+    <nav class="vac-tabs mb-4" aria-label="Sections">
+      <a class="vac-tab <%= section ? "" : "is-active" %>" href="/vacation/<%= token %>">All sections <span class="vac-count"><%= total %></span></a>
+      <% sections.forEach(s => { %>
+        <a class="vac-tab <%= section === s.value ? "is-active" : "" %>" href="/vacation/<%= token %>?section=<%= s.value %>"><%= s.label %> <span class="vac-count"><%= s.count %></span></a>
+      <% }) %>
+    </nav>
+
+    <% if (!jobs.length) { %>
+      <div class="panel panel-body text-center text-muted-2">No job card applications were submitted in these dates<%= section ? " for this section" : "" %>.</div>
+    <% } else { %>
+      <div class="table-responsive panel">
+        <table class="data-table vac-table">
+          <thead><tr>
+            <th>ARN</th><th>Submitted</th><th>Indentor</th><th>Section</th><th>Location</th><th>Description of work</th><th>Status</th>
+          </tr></thead>
+          <tbody>
+          <% jobs.forEach(j => { %>
+            <tr>
+              <td class="font-monospace fw-semibold text-nowrap"><%= j.arn %></td>
+              <td class="text-nowrap"><%= j.submittedOn %></td>
+              <td><%= j.indentor %><div class="small text-muted-2"><%= j.department %></div><div class="small text-muted-2"><%= j.email %> &middot; Ext. <%= j.contact %></div></td>
+              <td><%= j.section %><% if (j.crewSerialNumber) { %><div class="small font-monospace"><%= j.crewSerialNumber %></div><% } %></td>
+              <td><%= j.room || "—" %><% if (j.inCharge) { %><div class="small text-muted-2"><%= j.inCharge %></div><% } %></td>
+              <td class="vac-desc"><%= j.description %></td>
+              <td>
+                <span class="pill <%= /CLOSED/.test(j.status) ? "pill-done" : /REJECTED/.test(j.status) ? "pill-err" : "" %>"><%= j.status %></span>
+                <% if (j.technicians) { %><div class="small text-muted-2 mt-1"><%= j.technicians %></div><% } %>
+                <% if (j.rejection) { %><div class="small text-muted-2 mt-1"><%= j.rejection %></div><% } %>
+              </td>
+            </tr>
+          <% }) %>
+          </tbody>
+        </table>
+      </div>
+    <% } %>
+
+  <% } else { %>
+    <div class="panel signin">
+      <div class="panel-body">
+        <h1>Vacation mode access</h1>
+        <% if (startDate) { %>
+          <p class="sub">Job card applications submitted from <strong><%= startDate %></strong> to <strong><%= endDate %></strong></p>
+        <% } else { %>
+          <p class="sub">Online Job Card Portal</p>
+        <% } %>
+
+        <% if (error) { %>
+          <div class="flash flash-err text-start" role="alert">
+            <i class="bi bi-exclamation-circle" aria-hidden="true"></i><span><%= error %></span>
+          </div>
+        <% } %>
+        <% if (locals.notice) { %>
+          <div class="flash flash-ok text-start" role="status">
+            <i class="bi bi-envelope-check" aria-hidden="true"></i><span><%= notice %></span>
+          </div>
+        <% } %>
+
+        <% if (mode === "email") { %>
+          <form method="post" action="/vacation/<%= token %>/otp" class="text-start">
+            <div class="field">
+              <label class="form-label" for="vacEmail">Your email address</label>
+              <input type="email" class="form-control" id="vacEmail" name="email" value="<%= email %>" maxlength="255" required autofocus autocomplete="email">
+              <div class="form-text">Enter the email address this link was sent to (<%= maskedEmail %>). A one-time code will be emailed to you.</div>
+            </div>
+            <button type="submit" class="btn btn-solid theme-primary btn-lg w-100 mt-4">Send code</button>
+          </form>
+        <% } else if (mode === "code") { %>
+          <form method="post" action="/vacation/<%= token %>/verify" id="vacCodeForm" autocomplete="off">
+            <label class="form-label" for="vacCode">Enter the 6-digit code sent to <%= maskedEmail %></label>
+            <div class="otp otp-lg justify-content-center mb-6" data-bs-otp data-bs-length="6">
+              <input type="text" class="otp-input" id="vacCode" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autofocus autocomplete="one-time-code">
+            </div>
+            <button type="submit" class="btn btn-solid theme-primary btn-lg w-100">Verify and open</button>
+          </form>
+          <p class="help"><a href="/vacation/<%= token %>">Didn't get the code? Send a new one</a></p>
+          <p class="help mt-2">After verifying, access stays open for one hour.</p>
+        <% } %>
+
+        <p class="help">For any query, write to <a href="mailto:<%= HELPDESK.email %>"><%= HELPDESK.email %></a> or call Extension <strong><%= HELPDESK.extension %></strong>.</p>
+      </div>
+    </div>
+  <% } %>
+  </div>
+</main>
+
+<%- include("partials/footer", { scripts: ["/js/vacation.js"] }) %>

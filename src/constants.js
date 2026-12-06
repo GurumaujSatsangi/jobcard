@@ -18,7 +18,17 @@ export const STATUS = {
   TECHNICIAN_ASSIGNED: "TECHNICIAN ASSIGNED",
   MATERIAL_ISSUED: "MATERIAL ISSUED BY STORE IN-CHARGE",
   CLOSED: "APPLICATION CLOSED",
+  REJECTED: "APPLICATION REJECTED",
 };
+
+// Why an admin rejected a job card (assign technician page).
+export const REJECTION_REASONS = {
+  DUPLICATE: "Duplicate application",
+  WRONG_SECTION: "This job card does not belong to this section",
+  INDENTOR_REQUEST: "Job card application rejected on indentor's request",
+};
+// Statuses after which a job card is finished (not open any more).
+export const FINAL_STATUSES = ["APPLICATION CLOSED", "APPLICATION REJECTED"];
 
 // Preventive services: four per AC per year, raised by an admin.
 export const PREVENTIVE_TYPES = [1, 2, 3, 4].map((n) => ({ value: n, label: `Preventive Service ${n}` }));
