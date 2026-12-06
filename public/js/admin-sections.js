@@ -84,7 +84,7 @@ async function loadTechs() {
         <td>
           ${t.role === "CHILD" ? '<span class="tree-mark" aria-hidden="true">↳</span>' : ""}<strong>${esc(t.name)}</strong>
           ${t.active ? "" : '<span class="pill pill-muted">Inactive</span>'}
-          <div class="small text-muted-2">${t.role === "CHILD" ? `Child of ${esc(t.parentName ?? "—")}` : "Parent technician"}${t.orgName ? ` · ${t.staffType === "AGENCY" ? "Agency" : "AMC"}: ${esc(t.orgName)}` : ""}</div>
+          <div class="small text-muted-2">${t.role === "CHILD" ? `Child of ${esc(t.parentName ?? "—")}` : "Parent technician"} · email shows ${t.contactShown === "EXTENSION" ? "extension" : "mobile"}${t.orgName ? ` · ${t.staffType === "AGENCY" ? "Agency" : "AMC"}: ${esc(t.orgName)}` : ""}</div>
         </td>
         <td class="text-nowrap">${dash(t.mobile)}${t.role !== "CHILD" && t.mobile && !t.telegramLinked ? '<div class="small text-danger">Telegram not linked: no job alerts</div>' : ""}</td>
         <td class="text-nowrap">${dash(t.extension)}</td>
@@ -204,6 +204,7 @@ function openForm(tech = null) {
     if (type) type.checked = true;
     $("tOrg").value = tech.orgName ?? "";
     form.querySelector(`[name="role"][value="${tech.role}"]`).checked = true;
+    form.querySelector(`[name="contactShown"][value="${tech.contactShown}"]`).checked = true;
     $("tMobile").value = tech.mobile ?? "";
     $("tExt").value = tech.extension ?? "";
   }
@@ -254,12 +255,15 @@ form.addEventListener("submit", async (e) => {
     orgName: $("tOrg").value.trim(),
     role: form.role.value,
     parentId: Number($("tParent").value) || null,
+    contactShown: form.contactShown.value,
     mobile: $("tMobile").value.trim(),
     extension: $("tExt").value.trim(),
   };
   const errors = {};
   if (!body.name) errors.name = "Name of the technician is required.";
   if (!body.role) errors.role = "Choose Parent or Child technician.";
+  if (!body.contactShown) errors.contactShown = "Choose which contact is shown in the email.";
+  else if (body.contactShown === "EXTENSION" && !body.extension) errors.extension = "Enter the extension number, or show the mobile number instead.";
   if (body.role === "CHILD" && !body.parentId) errors.parentId = "Choose the parent technician.";
   if (!body.staffType) errors.staffType = "Choose IACS Staff, AMC Staff or Agency Staff.";
   if (ORG[body.staffType] && !body.orgName) errors.orgName = `Enter the name of the ${ORG[body.staffType]}.`;

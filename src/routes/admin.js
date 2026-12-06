@@ -12,6 +12,7 @@ import { AC_FIELDS, validateAc } from "../ac-fields.js";
 import { analyseCsv, templateCsv } from "../ac-import.js";
 import { keytagPdf } from "../keytag.js";
 import { jobCardPdf } from "../jobcard-pdf.js";
+import { preventivePdf } from "../preventive-pdf.js";
 import { serviceHistoryPdf } from "../service-history-pdf.js";
 import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin } from "../auth/admin-auth.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
@@ -131,6 +132,7 @@ const techJson = (t, parents = new Map()) => ({
   parentName: t.parent_id ? parents.get(t.parent_id) ?? null : null,
   mobile: t.mobile,
   extension: t.phone || null,
+  contactShown: t.contact_display === "EXTENSION" ? "EXTENSION" : "MOBILE",
   telegramLinked: Boolean(t.telegram_user_id),
   active: Boolean(t.active),
   createdAt: fmt(t.created_at),
@@ -156,6 +158,7 @@ function readTechnician(body) {
     parentId: Number(b.parentId) || null,
     mobile: normalizeMobile(b.mobile),
     extension: text(b.extension, 17),
+    contactShown: b.contactShown === "EXTENSION" ? "EXTENSION" : b.contactShown === "MOBILE" ? "MOBILE" : "",
   };
   const errors = {};
   if (!data.name) errors.name = "Name of the technician is required.";
@@ -169,6 +172,8 @@ function readTechnician(body) {
   if (!text(b.mobile, 20)) errors.mobile = "Mobile number is required.";
   else if (!data.mobile) errors.mobile = "Enter a valid 10-digit mobile number.";
   if (data.extension && !/^\d{1,4}$/.test(data.extension)) errors.extension = "Enter a valid IACS extension number (up to 4 digits).";
+  if (!data.contactShown) errors.contactShown = "Choose which contact is shown in the email to the indentor.";
+  else if (data.contactShown === "EXTENSION" && !data.extension && !errors.extension) errors.extension = "Enter the extension number, or show the mobile number instead.";
   if (!org) data.orgName = "";
   if (data.role !== "CHILD") data.parentId = null;
   if (Object.keys(errors).length) throw Object.assign(httpError(400, Object.values(errors)[0]), { errors });
@@ -257,9 +262,9 @@ router.post("/api/technicians", asyncRoute(async (req, res) => {
   const code = parent ? await uniquePasscode() : null;
   const { insertId } = await query(
     `INSERT INTO technician_accounts
-       (name, staff_type, amc_name, mobile, telegram_user_id, phone, section, role, parent_id, passcode_lookup, passcode_hash)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, section, t.role, t.parentId,
+       (name, staff_type, amc_name, mobile, telegram_user_id, phone, contact_display, section, role, parent_id, passcode_lookup, passcode_hash)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, section, t.role, t.parentId,
       code ? passcodeLookup(code) : null, code ? await hashPasscode(code) : null],
   );
   const row = await findTechnician(insertId);
@@ -296,9 +301,9 @@ router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
   const passcodeSql = code ? ", passcode_lookup = ?, passcode_hash = ?" : !parent ? ", passcode_lookup = NULL, passcode_hash = NULL" : "";
   await query(
     `UPDATE technician_accounts
-        SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, role = ?, parent_id = ? ${passcodeSql}
+        SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, contact_display = ?, role = ?, parent_id = ? ${passcodeSql}
       WHERE id = ?`,
-    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.role, t.parentId,
+    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, t.role, t.parentId,
       ...(code ? [passcodeLookup(code), await hashPasscode(code)] : []), current.id],
   );
   if (!parent) await revokeAllTechnician(current.id);
@@ -495,7 +500,7 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
     if (jc.status === STATUS.CLOSED) throw httpError(409, "This job card is already closed.");
 
     const load = async (ids) => (await tx.query(
-      `SELECT id, name, phone, mobile, amc_name, section, role, parent_id, telegram_user_id
+      `SELECT id, name, phone, mobile, contact_display, amc_name, section, role, parent_id, telegram_user_id
          FROM technician_accounts WHERE id IN (${ids.map(() => "?").join(",")}) AND active = 1`, ids,
     )).rows;
     let techs = await load(wanted);
@@ -562,7 +567,10 @@ router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
   if (added.length || removed.length) {
     notifyAssigned(
       { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name, section: jc.section, description: jc.description },
-      techs.map((t) => ({ name: t.name, mobile: t.mobile, phone: t.phone })),
+      // Only the contact the admin chose for each technician (the other one if that is empty).
+      techs.map((t) => (t.contact_display === "EXTENSION" && t.phone
+        ? { name: t.name, mobile: null, phone: t.phone }
+        : { name: t.name, mobile: t.mobile, phone: t.mobile ? null : t.phone })),
     );
   }
   res.json({ ...result, telegramAlerts });
@@ -911,7 +919,25 @@ router.post("/api/preventive/services", asyncRoute(async (req, res) => {
     const toParent = await sendTechnicianAlert(tech.parent_telegram, msg);
     if (telegramAlert !== "sent") telegramAlert = toParent;
   }
-  res.status(201).json({ ref, telegramAlert });
+  res.status(201).json({ ref, telegramAlert, printUrl: `/admin/api/preventive/services/${arnPath(ref)}/receipt.pdf` });
+}));
+
+// Printable preventive service receipt (landscape, three columns).
+router.get("/api/preventive/services/:ref/receipt.pdf", asyncRoute(async (req, res) => {
+  const { rows: [ps] } = await query(
+    `SELECT ps.*, t.phone AS tech_phone,
+            a.in_charge AS ac_in_charge, a.school AS ac_school, a.room_number AS ac_room_number, a.brand AS ac_brand,
+            a.amc AS ac_amc, a.amc_start_date AS ac_amc_start_date, a.amc_end_date AS ac_amc_end_date,
+            a.amc_work_order_no AS ac_amc_work_order_no
+       FROM preventive_services ps
+       JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
+       LEFT JOIN technician_accounts t ON t.id = ps.technician_id
+      WHERE ps.ref = ?`,
+    [arnFromParam(req.params.ref)],
+  );
+  if (!ps) throw httpError(404, "Preventive service not found.");
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="preventive-${ps.ref.replaceAll("/", "-")}.pdf"` });
+  preventivePdf(ps).pipe(res);
 }));
 
 router.get("/api/preventive/services", asyncRoute(async (req, res) => {
@@ -930,11 +956,13 @@ router.get("/api/preventive/services", asyncRoute(async (req, res) => {
     `SELECT ps.*, a.room_number, a.school
        FROM preventive_services ps JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
        ${where}
-      ORDER BY ps.created_at DESC LIMIT ? OFFSET ?`,
+      ORDER BY (ps.ref LIKE 'WS/AC/P/%') DESC, CAST(SUBSTRING_INDEX(ps.ref, '/', -1) AS UNSIGNED) DESC, ps.created_at DESC, ps.id DESC
+      LIMIT ? OFFSET ?`,
     [...args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
   );
   res.json(paged(rows.map((r) => ({
     ref: r.ref,
+    printUrl: `/admin/api/preventive/services/${arnPath(r.ref)}/receipt.pdf`,
     crewSerialNumber: r.crew_serial_number,
     place: [r.room_number, r.school].filter(Boolean).join(", "),
     serviceType: `Preventive Service ${r.service_type}`,

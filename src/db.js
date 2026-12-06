@@ -491,6 +491,10 @@ export async function initDb() {
          ADD CONSTRAINT technician_parent_fk FOREIGN KEY (parent_id) REFERENCES technician_accounts (id)`,
     );
   }
+  // Which contact of a technician the indentor's email shows: MOBILE or EXTENSION.
+  if (!(await columnExists("technician_accounts", "contact_display"))) {
+    await query("ALTER TABLE technician_accounts ADD COLUMN contact_display VARCHAR(10) NOT NULL DEFAULT 'MOBILE' AFTER phone");
+  }
   // A job card can have several technicians. job_cards.technician_id keeps the
   // lead one; existing assignments are copied over once.
   const { rows: [{ n: hasJct }] } = await query(

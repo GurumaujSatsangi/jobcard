@@ -48,15 +48,10 @@ import { openQrScanner } from "/js/qr-scan.js";
     const d = step.details;
     if (!d) return "";
     if (step.key === "assigned") {
-      // One block per assigned technician: name and contact (mobile, else extension).
-      const techs = d.technicians ?? [];
-      return `<div class="step-details">${techs.map((t) => `
-        <div class="step-tech">
-          <div><span class="label">Technician:</span> ${esc(t.name) || "—"}</div>
-          <div><span class="label">Contact:</span> ${t.mobile
-            ? `<a href="tel:+91${esc(t.mobile)}">${esc(t.mobile)}</a>`
-            : t.phone ? `Ext. ${esc(t.phone)}` : "—"}</div>
-        </div>`).join("")}
+      // Assigned technician(s): names only.
+      const names = (d.technicians ?? []).map((t) => esc(t.name)).filter(Boolean);
+      return `<div class="step-details">
+        <div><span class="label">${names.length > 1 ? "Technicians" : "Technician"}:</span> ${names.join(", ") || "—"}</div>
       </div>`;
     }
     if (step.key === "material") {

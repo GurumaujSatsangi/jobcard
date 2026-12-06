@@ -574,7 +574,7 @@ const statusPill = (s) =>
       { label: "Status", render: (s) => psPill(s) },
       { label: "Technician", render: (s) => dash(s.technician) },
       { label: "Requested", render: (s) => `${dash(s.requestedOn)}<div class="small text-muted-2">${esc(s.requestedBy)}</div>` },
-      { label: "Completed", render: (s) => (s.closedOn || s.receiptUrl ? `${dash(s.closedOn)}${s.receiptUrl ? `<div><a href="${esc(s.receiptUrl)}" target="_blank" rel="noopener">Receipt</a></div>` : ""}` : "—") },
+      { label: "Completed", render: (s) => (s.closedOn || s.receiptUrl ? `${dash(s.closedOn)}${s.receiptUrl ? `<div><a href="${esc(s.receiptUrl)}" target="_blank" rel="noopener">Signed copy</a></div>` : ""}` : "—") },
     ],
   };
 
@@ -585,7 +585,8 @@ const statusPill = (s) =>
     columns: () => columns[tab],
     rowAction: {
       render: (a, i) => {
-        if (tab !== "acs") return "";
+        // Applications: the printable preventive service receipt.
+        if (tab !== "acs") return receiptButton(a.printUrl, "btn-sm");
         const all = a.done.length >= DATA.preventiveTypes.length;
         return `<button type="button" class="btn btn-outline theme-primary btn-sm" data-row="${i}" ${all ? "disabled title=\"All four raised\"" : ""}>Apply</button>`;
       },
@@ -654,25 +655,30 @@ const statusPill = (s) =>
     const btn = $("[data-save]", form);
     setBusy(btn, true, "Applying…");
     try {
-      const { ref, telegramAlert } = await api("/admin/api/preventive/services", { method: "POST", body });
+      const { ref, telegramAlert, printUrl } = await api("/admin/api/preventive/services", { method: "POST", body });
       setBusy(btn, false);
       showView(dialog, "list");
       list.reload();
       refreshReset();
-      flashList(`Preventive service ${ref} raised and sent to the technician. ${alertNote(telegramAlert, false)}`);
+      flashList(`Preventive service ${ref} raised and sent to the technician. ${alertNote(telegramAlert, false)}`, printUrl);
     } catch (err) {
       setBusy(btn, false);
       showFormError(form, err);
     }
   });
 
-  function flashList(msg) {
+  // printUrl: also offer the printable receipt (the note then stays until closed).
+  function flashList(msg, printUrl) {
     const area = $("[data-list]", dialog);
     const note = document.createElement("div");
     note.className = "flash flash-ok";
-    note.innerHTML = `<i class="bi bi-check-circle"></i><span>${esc(msg)}</span>`;
+    note.innerHTML = `<i class="bi bi-check-circle"></i><span>${esc(msg)}</span>${printUrl
+      ? ` <a class="btn btn-solid theme-primary btn-sm ms-auto" href="${esc(printUrl)}" target="_blank" rel="noopener"><i class="bi bi-file-earmark-arrow-down" aria-hidden="true"></i> Receipt</a>
+         <button type="button" class="btn btn-subtle theme-secondary btn-sm" aria-label="Close">✕</button>`
+      : ""}`;
+    note.querySelector("button")?.addEventListener("click", () => note.remove());
     area.before(note);
-    setTimeout(() => note.remove(), 6000);
+    if (!printUrl) setTimeout(() => note.remove(), 6000);
   }
 
   // --- yearly reset ---

@@ -2,7 +2,7 @@
 // available once a technician is assigned. Layout follows the Workshop's
 // paper job card: header with QR code, applicant details, assignment, AC /
 // AMC details (AC section), materials required + materials issued (store),
-// signatures, AMC inspection, gate pass and the indentor's sign-off.
+// remarks, signatures, AMC inspection, gate pass and the indentor's sign-off.
 // Generated on request; nothing is stored.
 //
 // Ink: no filled areas except the small logo and the QR code; thin rules and
@@ -12,7 +12,7 @@ import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 import { sectionLabel } from "./constants.js";
 
-const LOGO = path.resolve("public", "img", "logo-bw.png"); // greyscale logo
+const LOGO = path.resolve("public", "img", "receipt", "iacs-seal-bw.png"); // IACS seal, greyscale
 const INK = "#000000";
 const SOFT = "#4d4d4d";   // labels
 const LINE = "#8c8c8c";   // rules
@@ -29,7 +29,7 @@ function qrText(arn) {
   return base ? `${base}/dashboard?arn=${encodeURIComponent(String(arn).replaceAll("/", "-"))}` : String(arn);
 }
 
-function drawQr(doc, text, x, y, size) {
+export function drawQr(doc, text, x, y, size) {
   const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
   const n = qr.modules.size;
   const cell = size / n;
@@ -136,12 +136,9 @@ export function jobCardPdf(jc) {
 
   // ---------------- assignment ----------------
   heading("Assignment");
-  // All assigned technicians, each with a contact (mobile, else extension).
+  // All assigned technicians, with their extension if they have one (no mobile numbers on receipts).
   const techs = jc.techs?.length ? jc.techs : jc.technician_name ? [{ name: jc.technician_name, phone: jc.technician_phone }] : [];
-  const techLine = (t) => {
-    const contact = t.mobile ? `Mob. ${t.mobile}` : t.phone ? `Ext. ${t.phone}` : null;
-    return `${t.name}${contact ? ` (${contact})` : ""}`;
-  };
+  const techLine = (t) => `${t.name}${t.phone ? ` (Ext. ${t.phone})` : ""}`;
   const techNames = techs.length ? techs.map(techLine).join(";  ") : "—";
   text(techs.length > 1 ? "Assigned to (technicians)" : "Assigned to", M, y, { size: 7, color: SOFT });
   // Up to two lines for several technicians.
@@ -218,9 +215,11 @@ export function jobCardPdf(jc) {
   y += 30;
 
   // ---------------- sign-off ----------------
-  heading("Verification & sign-off");
+  heading("Remarks");
   // Signature lines; pushed towards the bottom of the page when there is room.
   const signTop = Math.max(y + 24, H - (isAc ? 170 : 128)); // the AC sign-off block is taller
+  // Ruled lines for remarks in the space above the signatures.
+  for (let ly = y + 14; ly <= signTop - 30; ly += 18) hline(M, W - M, ly, { color: WRITE });
   const sigs = isAc
     ? ["Signature of Technician", "Signature of In-charge\nAMC / Internal AC Section", "Signature of T.O. – Electrical"]
     : ["Signature of Technician", "Signature of Section In-charge"];

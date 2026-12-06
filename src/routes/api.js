@@ -198,11 +198,9 @@ router.get("/job-cards/:arn", async (req, res, next) => {
         key: "assigned",
         title: "Technician Assigned",
         at: ts(jc.assigned_at),
-        // Each assigned technician with a contact (mobile, else extension).
+        // Assigned technicians: names only (the contact is in the email to the indentor).
         details: jc.assigned_at
-          ? { technicians: techs.length
-              ? techs.map((t) => ({ name: t.name, mobile: t.mobile || null, phone: t.phone || null }))
-              : [{ name: jc.technician_name, mobile: null, phone: jc.technician_phone || null }] }
+          ? { technicians: techs.length ? techs.map((t) => ({ name: t.name })) : [{ name: jc.technician_name }] }
           : null,
       },
       {

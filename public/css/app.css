@@ -97,18 +97,14 @@
   /* ---------- Header ---------- */
   .site-header { background: var(--iacs-navy); color: #fff; }
   .site-header .bar { display: flex; align-items: center; gap: 1rem; min-height: 78px; }
-  /* Brand: full IACS logo (white text) | divider | 150 years badge */
+  /* Brand: full IACS logo (white text); the seal on very narrow phones */
   .brand { display: flex; align-items: center; gap: .9rem; color: #fff; text-decoration: none; margin-right: auto; min-width: 0; padding-block: .55rem; }
   .brand img { display: block; flex-shrink: 0; }
   .brand-logo { height: 46px; width: auto; max-width: 100%; }
   .brand-seal { display: none !important; width: 40px; height: 40px; }
-  .brand-divider { width: 1px; height: 38px; background: rgb(255 255 255 / .35); flex-shrink: 0; }
-  .brand-150 { width: 58px; height: 58px; border-radius: 50%; }
   @media (max-width: 767.98px) {
     .brand { gap: .65rem; }
     .brand-logo { height: 34px; }
-    .brand-divider { height: 30px; }
-    .brand-150 { width: 46px; height: 46px; }
   }
   /* Very narrow phones: the seal instead of the full logo, so the menu still fits. */
   @media (max-width: 479.98px) {
@@ -542,8 +538,6 @@
     color: #fff;
   }
   .hero-inner { padding-block: clamp(3rem, 9vw, 6.5rem); text-align: center; max-width: 54rem; }
-  .hero-inst { font-size: clamp(15px, 2.2vw, 19px); font-weight: 600; letter-spacing: .02em; margin: 0 0 .35rem; color: #fff; }
-  .hero-note { font-size: 12px; line-height: 1.5; color: #c9d2ff; margin: 0 auto 1.75rem; max-width: 40rem; }
   .hero h1 { font-size: clamp(2rem, 5.5vw, 3.25rem); font-weight: 700; line-height: 1.1; margin: 0 0 1rem; color: #fff; letter-spacing: -.01em; }
   .hero-lead { font-size: clamp(15px, 2vw, 18px); line-height: 1.6; color: #e3e8ff; margin: 0 auto 2rem; max-width: 40rem; }
   .hero-actions { display: flex; flex-wrap: wrap; gap: .75rem; justify-content: center; }
@@ -590,30 +584,29 @@
 .hero-actions .hero-btn-secondary { background: transparent; color: #fff; border: 1px solid rgb(255 255 255 / .7); }
 .hero-actions .hero-btn-secondary:hover { background: rgb(255 255 255 / .12); color: #fff; }
 
-/* 150 years badge: golden ring with a slowly sweeping shine. */
+/* Hero: "Celebrating 150 years" logo in a golden frame with a sweeping shine. */
 @layer custom {
-  .brand-ring {
-    position: relative; display: grid; place-items: center; flex-shrink: 0;
-    padding: 3px; border-radius: 50%; isolation: isolate;
-    background: conic-gradient(from 210deg, #8a6212, #e9c766, #fff3c4, #c99a2e, #8a6212, #d9b04a, #fff3c4, #b58520, #8a6212);
-    box-shadow: 0 0 0 1px rgb(255 226 140 / .35), 0 0 10px rgb(255 200 80 / .45);
+  .hero-150 {
+    position: relative; display: inline-block; overflow: hidden; isolation: isolate;
+    width: min(100%, 300px); margin: 0 auto 1.6rem; padding: 4px; border-radius: 18px;
+    background: linear-gradient(135deg, #8a6212, #e9c766 25%, #fff3c4 45%, #c99a2e 60%, #8a6212 80%, #d9b04a);
+    box-shadow: 0 0 0 1px rgb(255 226 140 / .4), 0 0 14px rgb(255 200 80 / .45);
   }
-  /* A narrow band of light that travels round the ring. */
-  .brand-ring::before {
-    content: ""; position: absolute; inset: 0; border-radius: 50%; z-index: -1; pointer-events: none;
-    background: conic-gradient(from 0deg, transparent 0 78%, rgb(255 255 255 / .95) 86%, transparent 94%);
-    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
-            mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+  /* A band of light travelling round the frame (only the 4px border shows it). */
+  .hero-150::before {
+    content: ""; position: absolute; z-index: 0; left: 50%; top: 50%; width: 200%; aspect-ratio: 1;
+    translate: -50% -50%; pointer-events: none;
+    background: conic-gradient(from 0deg, transparent 0 80%, rgb(255 255 255 / .95) 88%, transparent 96%);
   }
-  .brand-ring .brand-150 { position: relative; z-index: 1; background: #fff; }
+  .hero-150 img { position: relative; z-index: 1; display: block; width: 100%; height: auto; border-radius: 14px; }
   @media (prefers-reduced-motion: no-preference) {
-    .brand-ring::before { animation: brand-ring-shine 3.5s linear infinite; z-index: 2; }
-    .brand-ring { animation: brand-ring-glow 3.5s ease-in-out infinite; }
+    .hero-150::before { animation: hero-150-shine 4s linear infinite; }
+    .hero-150 { animation: hero-150-glow 4s ease-in-out infinite; }
   }
-  @keyframes brand-ring-shine { to { transform: rotate(1turn); } }
-  @keyframes brand-ring-glow {
-    0%, 100% { box-shadow: 0 0 0 1px rgb(255 226 140 / .35), 0 0 8px rgb(255 200 80 / .35); }
-    50%      { box-shadow: 0 0 0 1px rgb(255 226 140 / .55), 0 0 16px rgb(255 205 90 / .7); }
+  @keyframes hero-150-shine { to { rotate: 1turn; } }
+  @keyframes hero-150-glow {
+    0%, 100% { box-shadow: 0 0 0 1px rgb(255 226 140 / .4), 0 0 10px rgb(255 200 80 / .35); }
+    50%      { box-shadow: 0 0 0 1px rgb(255 226 140 / .6), 0 0 24px rgb(255 205 90 / .75); }
   }
 }
 

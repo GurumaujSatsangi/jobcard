@@ -22,6 +22,10 @@ export const STATUS = {
 
 // Preventive services: four per AC per year, raised by an admin.
 export const PREVENTIVE_TYPES = [1, 2, 3, 4].map((n) => ({ value: n, label: `Preventive Service ${n}` }));
+// AMC work order printed in the header of preventive service receipts (from
+// the Workshop's receipt template). Change it when the AMC contract changes;
+// set to "" to leave the line out.
+export const PS_WORK_ORDER = "IACS/WS/AMC-AC/2024-25/16 Dated 25.02.2025";
 export const PS_STATUS = { ASSIGNED: "ASSIGNED", CLOSED: "CLOSED" };
 
 export const OFFICIAL_EMAIL_DOMAIN = "iacs.res.in";

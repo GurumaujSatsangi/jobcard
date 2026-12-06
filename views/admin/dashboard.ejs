@@ -369,6 +369,15 @@
             <div class="invalid-feedback" data-for="extension"></div>
           </div>
         </div>
+        <div class="field" role="radiogroup" aria-labelledby="tContactLabel" aria-required="true">
+          <span class="field-label" id="tContactLabel">Contact shown in the email to the indentor <span class="req">*</span></span>
+          <div class="choice-list two-col">
+            <label class="choice" for="tShowMobile"><input class="radio" type="radio" name="contactShown" id="tShowMobile" value="MOBILE" required> <span>Mobile number</span></label>
+            <label class="choice" for="tShowExt"><input class="radio" type="radio" name="contactShown" id="tShowExt" value="EXTENSION"> <span>Extension number</span></label>
+          </div>
+          <div class="form-text">Only this one is sent to the indentor when the technician is assigned. The status page shows the technician's name only.</div>
+          <div class="invalid-feedback" data-for="contactShown"></div>
+        </div>
         <div class="form-actions">
           <span class="flex-grow-1"></span>
           <button type="button" class="btn btn-subtle theme-secondary" data-go="techs">Cancel</button>

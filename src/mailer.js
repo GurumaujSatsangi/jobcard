@@ -163,7 +163,7 @@ function layout(bodyHtml) {
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border:1px solid #e3e5ec;border-radius:8px;overflow:hidden">
       <tr><td style="background:#041353;padding:16px 24px;font-family:${FONT};font-size:16px;font-weight:bold;color:#ffffff">
         Online Job Card Portal
-        <div style="font-size:12px;font-weight:normal;color:#c9d2ff;margin-top:2px">Workshop, Indian Association for the Cultivation of Science</div>
+        <div style="font-size:12px;font-weight:normal;color:#c9d2ff;margin-top:2px">Engineering Workshop, Indian Association for the Cultivation of Science</div>
       </td></tr>
       <tr><td style="padding:26px 24px 24px">${bodyHtml}</td></tr>
     </table>
