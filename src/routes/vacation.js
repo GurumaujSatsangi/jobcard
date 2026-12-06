@@ -4,8 +4,9 @@ import { Router } from "express";
 import crypto from "node:crypto";
 import rateLimit from "express-rate-limit";
 import { query } from "../db.js";
-import { SECTIONS, sectionLabel, REJECTION_REASONS } from "../constants.js";
-import { techNamesSql } from "../assignments.js";
+import { SECTIONS, STATUS, sectionLabel, REJECTION_REASONS, arnFromParam, arnPath } from "../constants.js";
+import { techNamesSql, techniciansOfJob } from "../assignments.js";
+import { techniciansFor, assignTechnicians, rejectJobCard } from "../job-actions.js";
 import { sendVacationOtp } from "../mailer.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 import {
@@ -129,6 +130,8 @@ router.get("/:token", asyncRoute(async (req, res) => {
       status: r.status,
       rejection: r.rejection_reason ? REJECTION_REASONS[r.rejection_reason] ?? r.rejection_reason : null,
       technicians: r.technicians,
+      url: `/vacation/${v.token}/job/${arnPath(r.arn)}`,
+      canAssign: r.status !== STATUS.CLOSED && r.status !== STATUS.REJECTED,
     })),
   });
 }));
@@ -201,6 +204,101 @@ router.post("/:token/verify", verifyLimiter, asyncRoute(async (req, res) => {
   await query("DELETE FROM vacation_sessions WHERE expires_at < UTC_TIMESTAMP(3) - INTERVAL 1 DAY");
   res.cookie(COOKIE, raw, { ...cookieOpts(v.token), maxAge: ends.getTime() - Date.now() });
   res.redirect(`/vacation/${v.token}`);
+}));
+
+// ---------- one job card: assign / reassign technicians, reject ----------
+
+// Signed in, and the job card was submitted in the vacation's dates.
+async function loadJob(req, res) {
+  const v = req.vacation;
+  if (!(await currentSession(req))) {
+    res.redirect(`/vacation/${v.token}`);
+    return null;
+  }
+  const { rows: [jc] } = await query(
+    `SELECT jc.*, a.room_number AS ac_room, a.in_charge AS ac_in_charge
+       FROM job_cards jc LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
+      WHERE jc.arn = ? AND jc.created_at >= ? AND jc.created_at < ?`,
+    [arnFromParam(req.params.arn), istDayStart(dayString(v.start_date)), istDayStart(dayString(v.end_date), 1)],
+  );
+  if (!jc) {
+    res.status(404).render("vacation", { ...base(v), mode: "closed", error: "That job card isn't one of the applications shared through this link." });
+    return null;
+  }
+  return jc;
+}
+
+async function renderJob(req, res, jc, { notice = null, error = null, status = 200 } = {}) {
+  const v = req.vacation;
+  const assigned = await techniciansOfJob(jc.id);
+  res.status(status).render("vacation", {
+    ...base(v),
+    mode: "job",
+    notice,
+    error,
+    backUrl: `/vacation/${v.token}`,
+    jobUrl: `/vacation/${v.token}/job/${arnPath(jc.arn)}`,
+    job: {
+      arn: jc.arn,
+      status: jc.status,
+      section: sectionLabel(jc.section),
+      indentor: `${jc.first_name} ${jc.last_name}`,
+      email: jc.email,
+      contact: jc.contact_number,
+      department: jc.department,
+      crewSerialNumber: jc.section === "AC_REFRIGERATION" ? jc.crew_serial_number : null,
+      room: jc.ac_room || jc.room_number,
+      inCharge: jc.ac_in_charge || jc.lab_in_charge,
+      description: jc.description,
+      submittedOn: fmt(jc.created_at),
+      assigned: assigned.length ? assigned.map((t) => t.name) : jc.technician_name ? [jc.technician_name] : [],
+      assignedIds: assigned.map((t) => t.id),
+      assignedAt: fmt(jc.assigned_at),
+      materials: jc.materials_issued,
+      closedAt: fmt(jc.closed_at),
+      rejection: jc.rejected_at
+        ? { reason: REJECTION_REASONS[jc.rejection_reason] ?? jc.rejection_reason, remarks: jc.rejection_remarks, by: jc.rejected_by, at: fmt(jc.rejected_at) }
+        : null,
+      canAssign: jc.status !== STATUS.CLOSED && jc.status !== STATUS.REJECTED,
+      canReject: jc.status === STATUS.SUBMITTED || jc.status === STATUS.TECHNICIAN_ASSIGNED,
+    },
+    technicians: await techniciansFor(jc.section),
+    reasons: Object.entries(REJECTION_REASONS).map(([value, label]) => ({ value, label })),
+  });
+}
+
+const reload = (jc) => query("SELECT jc.*, a.room_number AS ac_room, a.in_charge AS ac_in_charge FROM job_cards jc LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number WHERE jc.id = ?", [jc.id]).then((r) => r.rows[0]);
+
+router.get("/:token/job/:arn", asyncRoute(async (req, res) => {
+  const jc = await loadJob(req, res);
+  if (!jc) return;
+  const done = { assigned: "Technicians saved. They have been alerted on Telegram and the indentor has been emailed.",
+    rejected: "The job card was rejected. The indentor has been emailed." }[req.query.done] ?? null;
+  await renderJob(req, res, jc, { notice: done });
+}));
+
+router.post("/:token/job/:arn/assign", asyncRoute(async (req, res) => {
+  const jc = await loadJob(req, res);
+  if (!jc) return;
+  try {
+    await assignTechnicians(jc.arn, { technicianIds: [].concat(req.body?.technicianIds ?? []) });
+  } catch (err) {
+    if (!err.expose) throw err;
+    return renderJob(req, res, jc, { error: err.message, status: err.status });
+  }
+  res.redirect(`/vacation/${req.vacation.token}/job/${arnPath(jc.arn)}?done=assigned`);
+}));
+
+router.post("/:token/job/:arn/reject", asyncRoute(async (req, res) => {
+  const jc = await loadJob(req, res);
+  if (!jc) return;
+  try {
+    await rejectJobCard(jc.arn, req.body, `${req.vacation.email} (vacation link)`);
+  } catch (err) {
+    if (!err.expose) throw err;
+    return renderJob(req, res, await reload(jc), { error: err.message, status: err.status });
+  }
+  res.redirect(`/vacation/${req.vacation.token}/job/${arnPath(jc.arn)}?done=rejected`);
 }));
 
 router.post("/:token/logout", asyncRoute(async (req, res) => {

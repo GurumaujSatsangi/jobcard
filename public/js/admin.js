@@ -363,11 +363,56 @@ const statusPill = (s) =>
     return `<input type="${type}" class="form-control" id="${id}" name="${f.key}" ${mode} ${f.max ? `maxlength="${f.max}"` : ""} ${f.required ? "required" : ""} ${f.auto ? "readonly tabindex=\"-1\"" : ""}>`;
   }
 
+  // Keytags of several ACs: the selection is kept across pages and searches.
+  const acSelected = new Set();
+  const syncKeytags = () => {
+    const n = acSelected.size;
+    const pages = Math.ceil(n / 4);
+    $("#acKeytagCount").innerHTML = n
+      ? `<strong>${n}</strong> AC${n === 1 ? "" : "s"} selected for keytags (${pages} A4 page${pages === 1 ? "" : "s"})`
+      : "Tick ACs to download their keytags together (4 per A4 page).";
+    $("#acKeytagDownload").disabled = !n;
+    $("#acKeytagClear").hidden = !n;
+    $("#acKeytagIds").value = [...acSelected].sort((a, b) => a - b).join(",");
+  };
+  $("[data-list]", dialog).addEventListener("change", (e) => {
+    const sr = Number(e.target.dataset.acSelect);
+    if (!sr) return;
+    if (e.target.checked) acSelected.add(sr);
+    else acSelected.delete(sr);
+    syncKeytags();
+  });
+  $("#acSelectPage").addEventListener("click", () => {
+    $$("[data-ac-select]", dialog).forEach((c) => { c.checked = true; acSelected.add(Number(c.dataset.acSelect)); });
+    syncKeytags();
+  });
+  $("#acSelectAll").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const q = $("[data-filters] input[name=q]", dialog).value.trim();
+      const ids = await api(`/admin/api/ac-units/ids?${new URLSearchParams(q ? { q } : {})}`);
+      ids.forEach((sr) => acSelected.add(sr));
+      $$("[data-ac-select]", dialog).forEach((c) => { c.checked = acSelected.has(Number(c.dataset.acSelect)); });
+      syncKeytags();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#acKeytagClear").addEventListener("click", () => {
+    acSelected.clear();
+    $$("[data-ac-select]", dialog).forEach((c) => { c.checked = false; });
+    syncKeytags();
+  });
+
   const list = createList({
     dialog,
     url: "/admin/api/ac-units",
     empty: "No ACs match.",
     columns: [
+      { label: "Keytag", render: (a) => `<input type="checkbox" class="checkbox" data-ac-select="${a.sr_no}" ${acSelected.has(a.sr_no) ? "checked" : ""} aria-label="Select ${esc(a.crew_serial_number)} for keytag download">` },
       { label: "CREW No.", render: (a) => `<span class="font-monospace">${esc(a.crew_serial_number)}</span>` },
       { label: "Brand", render: (a) => dash(a.brand) },
       { label: "Type", render: (a) => dash([a.ac_type, a.capacity_tr && `${a.capacity_tr} T`].filter(Boolean).join(", ")) },

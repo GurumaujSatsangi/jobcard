@@ -106,6 +106,16 @@
         <button type="button" class="btn btn-outline theme-primary" data-import><i class="bi bi-upload" aria-hidden="true"></i> Import CSV</button>
         <button type="button" class="btn btn-solid theme-primary" data-add><i class="bi bi-plus-lg" aria-hidden="true"></i> Add AC</button>
       </form>
+      <!-- Keytag selection: several ACs' keytags in one PDF, 4 per A4 page -->
+      <form class="keytag-bar" id="acKeytagForm" method="post" action="/admin/api/ac-units/keytags.pdf" target="_blank">
+        <input type="hidden" name="ids" id="acKeytagIds">
+        <span class="small" id="acKeytagCount">Tick ACs to download their keytags together (4 per A4 page).</span>
+        <span class="flex-grow-1"></span>
+        <button type="button" class="btn btn-subtle theme-secondary btn-sm" id="acSelectPage">Select this page</button>
+        <button type="button" class="btn btn-subtle theme-secondary btn-sm" id="acSelectAll">Select all matching</button>
+        <button type="button" class="btn btn-subtle theme-secondary btn-sm" id="acKeytagClear" hidden>Clear selection</button>
+        <button type="submit" class="btn btn-solid theme-primary btn-sm" id="acKeytagDownload" disabled><i class="bi bi-qr-code" aria-hidden="true"></i> Download selected keytags</button>
+      </form>
       <div class="list-area" data-list></div>
     </div>
 
@@ -423,7 +433,7 @@
     <form class="form-section" id="vacationForm" novalidate>
       <div class="form-section-title">Vacation mode</div>
       <p class="small text-muted-2 mb-4">Turning on vacation mode creates a link that shows the job card applications of all sections submitted
-        between the start and end dates. The link is emailed to the address below (with a copy to <%= HELPDESK.email %>),
+        between the start and end dates; from it, technicians can be assigned or changed and job cards rejected. The link is emailed to the address below (with a copy to <%= HELPDESK.email %>),
         works from the start date until the end date, and then expires by itself. Opening it needs a one-time code sent to that email;
         after verifying, access stays open for one hour.</p>
       <div class="flash flash-err" data-form-error role="alert" hidden></div>

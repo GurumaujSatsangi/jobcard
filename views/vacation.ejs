@@ -28,7 +28,7 @@
       <div class="table-responsive panel">
         <table class="data-table vac-table">
           <thead><tr>
-            <th>ARN</th><th>Submitted</th><th>Indentor</th><th>Section</th><th>Location</th><th>Description of work</th><th>Status</th>
+            <th>ARN</th><th>Submitted</th><th>Indentor</th><th>Section</th><th>Location</th><th>Description of work</th><th>Status</th><th><span class="visually-hidden">Actions</span></th>
           </tr></thead>
           <tbody>
           <% jobs.forEach(j => { %>
@@ -44,11 +44,87 @@
                 <% if (j.technicians) { %><div class="small text-muted-2 mt-1"><%= j.technicians %></div><% } %>
                 <% if (j.rejection) { %><div class="small text-muted-2 mt-1"><%= j.rejection %></div><% } %>
               </td>
+              <td class="text-end">
+                <a class="btn <%= j.canAssign && !j.technicians ? "btn-solid" : "btn-outline" %> theme-primary btn-sm text-nowrap" href="<%= j.url %>"><%= !j.canAssign ? "View" : j.technicians ? "Manage" : "Assign" %></a>
+              </td>
             </tr>
           <% }) %>
           </tbody>
         </table>
       </div>
+    <% } %>
+
+  <% } else if (mode === "job") { %>
+    <a class="btn btn-subtle theme-secondary btn-sm mb-4" href="<%= backUrl %>"><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to all applications</a>
+    <div class="page-head">
+      <h1 class="font-monospace"><%= job.arn %></h1>
+      <p><%= job.section %> &middot; <span class="pill <%= /CLOSED/.test(job.status) ? "pill-done" : /REJECTED/.test(job.status) ? "pill-err" : "" %>"><%= job.status %></span></p>
+    </div>
+    <% if (error) { %>
+      <div class="flash flash-err" role="alert"><i class="bi bi-exclamation-circle" aria-hidden="true"></i><span><%= error %></span></div>
+    <% } %>
+    <% if (notice) { %>
+      <div class="flash flash-ok" role="status"><i class="bi bi-check-circle" aria-hidden="true"></i><span><%= notice %></span></div>
+    <% } %>
+
+    <div class="panel panel-body mb-5">
+      <div class="table-responsive"><table class="kv-table"><tbody>
+        <tr><th scope="row">Indentor</th><td><%= job.indentor %><div class="small text-muted-2"><%= job.email %> &middot; Ext. <%= job.contact %></div></td></tr>
+        <tr><th scope="row">School / Department / Section / Unit</th><td><%= job.department %></td></tr>
+        <% if (job.crewSerialNumber) { %><tr><th scope="row">CREW serial no.</th><td class="font-monospace"><%= job.crewSerialNumber %></td></tr><% } %>
+        <% if (job.room) { %><tr><th scope="row">Room / Lab no.</th><td><%= job.room %></td></tr><% } %>
+        <% if (job.inCharge) { %><tr><th scope="row">Faculty / In-charge</th><td><%= job.inCharge %></td></tr><% } %>
+        <tr><th scope="row">Description</th><td class="vac-desc"><%= job.description %></td></tr>
+        <tr><th scope="row">Submitted</th><td><%= job.submittedOn %></td></tr>
+        <tr><th scope="row"><%= job.assigned.length > 1 ? "Technicians" : "Technician" %></th><td><%= job.assigned.length ? job.assigned.join(", ") : "Not assigned yet" %><% if (job.assigned.length) { %><div class="small text-muted-2">Assigned <%= job.assignedAt %></div><% } %></td></tr>
+        <% if (job.materials) { %><tr><th scope="row">Materials issued</th><td><%= job.materials %></td></tr><% } %>
+        <% if (job.closedAt) { %><tr><th scope="row">Closed</th><td><%= job.closedAt %></td></tr><% } %>
+        <% if (job.rejection) { %><tr><th scope="row">Rejected</th><td><strong><%= job.rejection.reason %></strong><% if (job.rejection.remarks) { %><div><%= job.rejection.remarks %></div><% } %><div class="small text-muted-2"><%= job.rejection.by %> &middot; <%= job.rejection.at %></div></td></tr><% } %>
+      </tbody></table></div>
+    </div>
+
+    <% if (job.canAssign) { %>
+    <form class="panel panel-body mb-5" method="post" action="<%= jobUrl %>/assign" id="vacAssignForm">
+      <fieldset>
+        <legend class="form-label"><%= job.assigned.length ? "Change technicians" : "Assign technicians" %> <span class="text-muted-2 fw-normal">(<%= job.section %>; choose one or more)</span></legend>
+        <% if (technicians.length) { %>
+          <% if (technicians.some(t => t.role === "CHILD" && t.parentId)) { %><p class="small text-muted-2 mb-2">Choosing a child technician also chooses their parent.</p><% } %>
+          <div class="tech-checks">
+          <% technicians.forEach(t => { %>
+            <label class="choice tech-check <%= t.role === "CHILD" ? "is-child" : "" %>">
+              <input class="checkbox" type="checkbox" name="technicianIds" value="<%= t.id %>" <%= job.assignedIds.includes(t.id) ? "checked" : "" %> <% if (t.role === "CHILD" && t.parentId) { %>data-parent="<%= t.parentId %>"<% } %>>
+              <span><%= t.name %><% if (t.phone) { %> <span class="text-muted-2">(Ext. <%= t.phone %>)</span><% } %><% if (t.role === "CHILD") { %> <span class="small text-muted-2">child</span><% } %></span>
+            </label>
+          <% }) %>
+          </div>
+          <button type="submit" class="btn btn-solid theme-primary mt-3"><%= job.assigned.length ? "Save technicians" : "Assign" %></button>
+        <% } else { %>
+          <p class="text-muted-2 mb-0">No active technicians in this section yet.</p>
+        <% } %>
+      </fieldset>
+    </form>
+    <% } %>
+
+    <% if (job.canReject) { %>
+    <form class="panel panel-body mb-5" method="post" action="<%= jobUrl %>/reject" id="vacRejectForm">
+      <fieldset>
+        <legend class="form-label">Reject this job card</legend>
+        <div class="choice-list">
+        <% reasons.forEach((r, i) => { %>
+          <label class="choice" for="rejReason-<%= i %>">
+            <input class="radio" type="radio" name="reason" id="rejReason-<%= i %>" value="<%= r.value %>" required>
+            <span><%= r.label %></span>
+          </label>
+        <% }) %>
+        </div>
+        <div class="field mt-3">
+          <label class="form-label" for="rejRemarks">Remarks</label>
+          <textarea class="form-control" id="rejRemarks" name="remarks" rows="3" maxlength="2000" placeholder="Shown to the indentor in the email"></textarea>
+        </div>
+        <p class="small text-muted-2 mb-3">The indentor gets an email with the reason and your remarks.<%= job.assigned.length ? " The assigned technicians are taken off this job card." : "" %></p>
+        <button type="submit" class="btn btn-outline theme-danger"><i class="bi bi-x-circle" aria-hidden="true"></i> Reject job card</button>
+      </fieldset>
+    </form>
     <% } %>
 
   <% } else { %>
