@@ -133,7 +133,7 @@ export async function recordLoginEvent({ role, event, req, account, identifier, 
       `INSERT INTO login_events (role, account_id, account_name, identifier, event, detail, session_id, ip, user_agent, device)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [role, account?.id ?? null, cut(account?.name, 255), cut(identifier, 255), event, cut(detail, 255),
-        sessionId ?? null, ip, cut(ua, 300), describeDevice(ua)],
+        sessionId ?? null, ip, cut(ua, 300), cut(describeDevice(ua), 120)],
     );
     // Location after the response: never delays the sign-in.
     setImmediate(() => addLocation(insertId, ip, role, account?.id, event).catch(() => {}));
@@ -241,5 +241,27 @@ export async function pruneLoginEvents() {
     await query("DELETE FROM login_events WHERE created_at < UTC_TIMESTAMP(3) - INTERVAL ? DAY", [days]);
   } catch (err) {
     console.error("Login history: clean-up failed:", err.message);
+  }
+  await pruneSessions();
+}
+
+/**
+ * Delete sign-in sessions that ended (expired or signed out) more than 30
+ * days ago, and vacation codes/sessions over a day old. Active sessions are
+ * never touched. Runs with pruneLoginEvents.
+ */
+export async function pruneSessions() {
+  try {
+    for (const table of ["admin_sessions", "store_sessions", "technician_sessions"]) {
+      await query(
+        `DELETE FROM ${table}
+          WHERE expires_at < UTC_TIMESTAMP(3) - INTERVAL 30 DAY
+             OR (revoked_at IS NOT NULL AND revoked_at < UTC_TIMESTAMP(3) - INTERVAL 30 DAY)`,
+      );
+    }
+    await query("DELETE FROM vacation_otps WHERE expires_at < UTC_TIMESTAMP(3) - INTERVAL 1 DAY");
+    await query("DELETE FROM vacation_sessions WHERE expires_at < UTC_TIMESTAMP(3) - INTERVAL 1 DAY");
+  } catch (err) {
+    console.error("Session clean-up failed:", err.message);
   }
 }

@@ -21,7 +21,7 @@ const upload = multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
     filename: (_req, file, cb) =>
-      cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`),
+      cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase().slice(0, 10)}`),
   }),
   limits: { fileSize: 10 * 1024 * 1024, files: 5 },
   fileFilter: (_req, file, cb) =>
@@ -297,8 +297,29 @@ function validate(rawBody) {
 const removeFiles = (files = []) =>
   Promise.all(files.map((f) => fs.unlink(f.path).catch(() => {})));
 
+// Public form: at most 15 job cards per 15 minutes from one address (only
+// successful submissions count).
+const submitLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 15,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  skipFailedRequests: true,
+  message: { error: "Too many job cards submitted from this connection. Please wait 15 minutes and try again." },
+});
+
+// The form sends a random key with each new application; the same key again
+// (a double click, or a retry after a timeout) gets the first job card's ARN
+// instead of creating a second job card.
+const SUBMISSION_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function arnForSubmission(key) {
+  if (!key) return null;
+  const { rows: [jc] } = await query("SELECT arn FROM job_cards WHERE submission_key = ?", [key]);
+  return jc?.arn ?? null;
+}
+
 // Submit a new job card application.
-router.post("/job-cards", (req, res, next) => {
+router.post("/job-cards", submitLimiter, (req, res, next) => {
   upload.array("attachments", 5)(req, res, async (uploadErr) => {
     if (uploadErr) {
       await removeFiles(req.files);
@@ -313,6 +334,18 @@ router.post("/job-cards", (req, res, next) => {
     if (Object.keys(errors).length) {
       await removeFiles(req.files);
       return res.status(400).json({ error: "Please correct the highlighted fields.", errors });
+    }
+    const submissionKey = typeof req.body?.submissionKey === "string" && SUBMISSION_KEY_RE.test(req.body.submissionKey)
+      ? req.body.submissionKey.toLowerCase() : null;
+    try {
+      const already = await arnForSubmission(submissionKey);
+      if (already) {
+        await removeFiles(req.files);
+        return res.status(200).json({ arn: already, repeated: true });
+      }
+    } catch (err) {
+      await removeFiles(req.files);
+      return next(err);
     }
 
     // Photos are shrunk and re-saved as JPEG (PDFs are kept as they are).
@@ -353,18 +386,18 @@ router.post("/job-cards", (req, res, next) => {
         const inserted = await tx.query(
           `INSERT INTO job_cards
             (arn, first_name, last_name, email, contact_number, department, section,
-             item_type, crew_serial_number, details_correct, room_number, lab_in_charge, description)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             item_type, crew_serial_number, details_correct, room_number, lab_in_charge, description, submission_key)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           [newArn, data.firstName, data.lastName, data.email, data.contactNumber, data.department,
            data.section, data.itemType, data.crewSerialNumber, data.detailsCorrect,
-           data.roomNumber || null, data.labInCharge || null, data.description],
+           data.roomNumber || null, data.labInCharge || null, data.description, submissionKey],
         );
 
         for (const f of req.files ?? []) {
           await tx.query(
             `INSERT INTO job_card_attachments (job_card_id, original_name, stored_name, mime_type, size_bytes)
              VALUES (?,?,?,?,?)`,
-            [inserted.insertId, f.originalname, f.filename, f.mimetype, f.size],
+            [inserted.insertId, f.originalname.slice(0, 255), f.filename, f.mimetype, f.size],
           );
         }
         return newArn;
@@ -374,8 +407,13 @@ router.post("/job-cards", (req, res, next) => {
       res.status(201).json({ arn });
     } catch (err) {
       await removeFiles(req.files);
+      // The same form sent twice at the same moment: the other request saved it.
+      if (err.code === "ER_DUP_ENTRY" && submissionKey && String(err.message).includes("job_cards_submission_uq")) {
+        const arn = await arnForSubmission(submissionKey).catch(() => null);
+        if (arn) return res.status(200).json({ arn, repeated: true });
+      }
       if (err.status) {
-        return res.status(err.status).json({ error: err.message, errors: { [err.field]: err.message } });
+        return res.status(err.status).json({ error: err.message, errors: err.field ? { [err.field]: err.message } : undefined });
       }
       next(err);
     }

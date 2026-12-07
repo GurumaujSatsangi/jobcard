@@ -4,7 +4,7 @@ import express, { Router } from "express";
 import rateLimit from "express-rate-limit";
 import path from "node:path";
 import fs from "node:fs";
-import { query, cachedQuery, withTransaction, nextArnNumber, nextPreventiveRef } from "../db.js";
+import { query, cachedQuery, withTransaction, nextArnNumber, nextPreventiveRef, PREVENTIVE_COLUMNS } from "../db.js";
 import {
   SECTIONS, STATUS, PS_STATUS, STORE_UNITS, REJECTION_REASONS, PREVENTIVE_TYPES, sectionLabel, itemTypeLabel, normalizeCrewSerial, arnFromParam, arnPath,
 } from "../constants.js";
@@ -204,6 +204,15 @@ async function ensureMobileFree(mobile, exceptId = 0) {
   }
 }
 
+// The unique key catches two saves of the same number at the same moment.
+function mobileClash(err, mobile) {
+  if (err.code === "ER_DUP_ENTRY" && String(err.message).includes("technician_mobile_uq")) {
+    return Object.assign(httpError(409, `Mobile number ${mobile} already belongs to another technician.`),
+      { errors: { mobile: "This mobile number is already used by another technician." } });
+  }
+  return err;
+}
+
 // A parent account is only created/updated once the technician has shared
 // their mobile number with the Telegram bot, so job alerts can reach them.
 async function requireTelegram(mobile) {
@@ -263,7 +272,7 @@ router.post("/api/technicians", asyncRoute(async (req, res) => {
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, section, t.role, t.parentId,
       code ? passcodeLookup(code) : null, code ? await hashPasscode(code) : null],
-  );
+  ).catch((err) => { throw mobileClash(err, t.mobile); });
   const row = await findTechnician(insertId);
   // The passcode is also sent to the technician on Telegram.
   const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
@@ -306,7 +315,7 @@ router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
       WHERE id = ?`,
     [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, t.role, t.parentId,
       ...(code ? [passcodeLookup(code), await hashPasscode(code)] : []), current.id],
-  );
+  ).catch((err) => { throw mobileClash(err, t.mobile); });
   if (toChild) await revokeAllTechnician(current.id);
   const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
   res.json({ technician: techJson(await findTechnician(current.id)), passcode: code, passcodeSent });
@@ -343,20 +352,34 @@ router.delete("/api/technicians/:id", asyncRoute(async (req, res) => {
   const t = await findTechnician(req.params.id);
   const kids = await activeChildren(t.id);
   if (kids.length) throw httpError(409, `${t.name} is the parent of ${kids.join(", ")}. Move or remove those child technicians first.`);
-  const { rows: [use] } = await query(
-    `SELECT (SELECT COUNT(*) FROM job_card_technicians WHERE technician_id = ?) + (SELECT COUNT(*) FROM job_cards WHERE technician_id = ?) AS jobs,
-            (SELECT COUNT(*) FROM preventive_services WHERE technician_id = ?) AS services,
-            (SELECT COUNT(*) FROM technician_accounts WHERE parent_id = ?) AS children`,
-    [t.id, t.id, t.id, t.id],
-  );
+  // Checked and changed in one transaction with the account row locked, so a
+  // job assigned at the same moment can't slip in between.
+  const deleted = await withTransaction(async (tx) => {
+    const { rows: [locked] } = await tx.query("SELECT id FROM technician_accounts WHERE id = ? FOR UPDATE", [t.id]);
+    if (!locked) throw httpError(404, "That technician doesn't exist.");
+    const { rows: [use] } = await tx.query(
+      `SELECT (SELECT COUNT(*) FROM job_card_technicians WHERE technician_id = ?) + (SELECT COUNT(*) FROM job_cards WHERE technician_id = ?) AS jobs,
+              (SELECT COUNT(*) FROM preventive_services WHERE technician_id = ?) AS services,
+              (SELECT COUNT(*) FROM preventive_services_archive WHERE technician_id = ?) AS archived,
+              (SELECT COUNT(*) FROM technician_accounts WHERE parent_id = ?) AS children`,
+      [t.id, t.id, t.id, t.id, t.id],
+    );
+    if (Number(use.jobs) || Number(use.services) || Number(use.archived) || Number(use.children)) {
+      await tx.query("UPDATE technician_accounts SET active = 0 WHERE id = ?", [t.id]);
+      return false;
+    }
+    await tx.query("DELETE FROM technician_sessions WHERE technician_id = ?", [t.id]);
+    await tx.query("DELETE FROM technician_accounts WHERE id = ?", [t.id]);
+    return true;
+  }).catch((err) => {
+    if (err.code === "ER_ROW_IS_REFERENCED_2") throw httpError(409, `${t.name} was just given work, so the account can't be deleted. Try again to deactivate it.`);
+    throw err;
+  });
   await revokeAllTechnician(t.id);
-  if (Number(use.jobs) || Number(use.services) || Number(use.children)) {
-    await query("UPDATE technician_accounts SET active = 0 WHERE id = ?", [t.id]);
+  if (!deleted) {
     return res.json({ deleted: false, deactivated: true,
       message: `${t.name} has job history (or had child technicians), so the account was deactivated instead of deleted.${t.role === "CHILD" ? "" : " They can no longer sign in."}` });
   }
-  await query("DELETE FROM technician_sessions WHERE technician_id = ?", [t.id]);
-  await query("DELETE FROM technician_accounts WHERE id = ?", [t.id]);
   res.json({ deleted: true, message: `${t.name} was deleted.` });
 }));
 
@@ -368,11 +391,14 @@ const revokeAllTechnician = (id) =>
 router.get("/api/memos", asyncRoute(async (_req, res) => res.json(await listMemos())));
 
 router.post("/api/memos", asyncRoute(async (req, res) => {
-  res.status(201).json(await createMemo(req.body, { addedBy: `${req.admin.name} (Admin)` }));
+  res.status(201).json(await createMemo(req.body, { addedBy: `${req.admin.name.slice(0, 247)} (Admin)` }));
 }));
 
 // Admin only: start the next memo year (e.g. 2026-27 -> 2027-28); numbers restart at 0001.
-router.post("/api/memos/reset", asyncRoute(async (_req, res) => res.json(await resetMemoYear())));
+router.post("/api/memos/reset", asyncRoute(async (req, res) => {
+  const fromYear = typeof req.body?.fromYear === "string" ? req.body.fromYear : undefined;
+  res.json(await resetMemoYear(fromYear));
+}));
 
 // ---------- inventory (same as the store's, plus "edit quantity") ----------
 
@@ -404,7 +430,7 @@ router.put("/api/inventory/items/:id/quantity", asyncRoute(async (req, res) => {
 
 // Register items, add purchase records, keytags, issue records: the store's own routes.
 router.use("/api/inventory", (req, _res, next) => {
-  req.store = { id: null, name: `${req.admin.name} (Admin)` };
+  req.store = { id: null, name: `${req.admin.name.slice(0, 247)} (Admin)` };
   next();
 }, inventoryRouter);
 
@@ -655,11 +681,12 @@ router.get("/files/preventive/:ref", asyncRoute(async (req, res) => {
 
 const crewFor = (srNo) => `IACS/CREW/AC/${String(srNo).padStart(5, "0")}`;
 
-// Highest SR No. + 1. FOR UPDATE locks the top of the index so two inserts in
-// flight can't both read the same number.
+// Highest SR No. + 1. FOR UPDATE on the last index entry locks the top of the
+// index (and the gap after it), so two inserts in flight can't both use the same
+// number. (MAX() with FOR UPDATE may be answered from the index without locking.)
 async function nextSrNo(tx) {
-  const { rows } = await tx.query("SELECT COALESCE(MAX(sr_no), 0) AS n FROM ac_units FOR UPDATE");
-  return Number(rows[0].n) + 1;
+  const { rows } = await tx.query("SELECT sr_no FROM ac_units ORDER BY sr_no DESC LIMIT 1 FOR UPDATE");
+  return Number(rows[0]?.sr_no ?? 0) + 1;
 }
 
 // ---- Bulk import from CSV ----
@@ -704,8 +731,11 @@ router.post("/api/ac-units/import/preview", csvBody, asyncRoute(async (req, res)
 router.post("/api/ac-units/import/commit", csvBody, asyncRoute(async (req, res) => {
   const text = readCsv(req);
   const outcome = await withTransaction(async (tx) => {
-    // Lock the AC table's rows so numbering can't race with another import/add.
-    const existing = new Set((await tx.query("SELECT sr_no FROM ac_units FOR UPDATE")).rows.map((r) => Number(r.sr_no)));
+    // Lock only the top of the numbering, so new numbers can't race with another
+    // import or add; the rows being updated are locked by their own UPDATE. (The
+    // whole table used to be locked, holding up job card submissions meanwhile.)
+    await tx.query("SELECT sr_no FROM ac_units ORDER BY sr_no DESC LIMIT 1 FOR UPDATE");
+    const existing = new Set((await tx.query("SELECT sr_no FROM ac_units")).rows.map((r) => Number(r.sr_no)));
     const result = analyseCsv(text, existing);
     if (result.fatal) throw httpError(400, result.fatal);
     if (result.counts.error) throw httpError(400, `${result.counts.error} row(s) have problems. Fix them and preview again.`);
@@ -732,6 +762,9 @@ router.post("/api/ac-units/import/commit", csvBody, asyncRoute(async (req, res) 
       }
     }
     return { added: added.length, updated, newFrom: added.length ? crewFor(Math.min(...added)) : null, newTo: added.length ? crewFor(Math.max(...added)) : null };
+  }).catch((err) => {
+    if (err.code === "ER_DUP_ENTRY") throw httpError(409, "Another change to the AC list was saved at the same time. Preview the file again and import.");
+    throw err;
   });
   res.json(outcome);
 }));
@@ -855,17 +888,25 @@ router.put("/api/ac-units/:sr", asyncRoute(async (req, res) => {
 }));
 
 router.delete("/api/ac-units/:sr", asyncRoute(async (req, res) => {
-  const { rows: [ac] } = await query("SELECT crew_serial_number FROM ac_units WHERE sr_no = ?", [Number(req.params.sr) || 0]);
-  if (!ac) throw httpError(404, "AC not found.");
-  const { rows: [use] } = await query(
-    `SELECT (SELECT COUNT(*) FROM job_cards WHERE crew_serial_number = ?) AS jobs,
-            (SELECT COUNT(*) FROM preventive_services WHERE crew_serial_number = ?) AS services`,
-    [ac.crew_serial_number, ac.crew_serial_number],
-  );
-  if (Number(use.jobs) || Number(use.services)) {
-    throw httpError(409, `${ac.crew_serial_number} has ${use.jobs} job card(s) and ${use.services} preventive service(s), so it can't be deleted. Edit it instead.`);
-  }
-  await query("DELETE FROM ac_units WHERE crew_serial_number = ?", [ac.crew_serial_number]);
+  // Checked and deleted in one transaction with the AC row locked (a job card
+  // for this AC locks the same row first, so it can't be raised in between).
+  await withTransaction(async (tx) => {
+    const { rows: [ac] } = await tx.query("SELECT crew_serial_number FROM ac_units WHERE sr_no = ? FOR UPDATE", [Number(req.params.sr) || 0]);
+    if (!ac) throw httpError(404, "AC not found.");
+    const { rows: [use] } = await tx.query(
+      `SELECT (SELECT COUNT(*) FROM job_cards WHERE crew_serial_number = ?) AS jobs,
+              (SELECT COUNT(*) FROM preventive_services WHERE crew_serial_number = ?)
+                + (SELECT COUNT(*) FROM preventive_services_archive WHERE crew_serial_number = ?) AS services`,
+      [ac.crew_serial_number, ac.crew_serial_number, ac.crew_serial_number],
+    );
+    if (Number(use.jobs) || Number(use.services)) {
+      throw httpError(409, `${ac.crew_serial_number} has ${use.jobs} job card(s) and ${use.services} preventive service(s), so it can't be deleted. Edit it instead.`);
+    }
+    await tx.query("DELETE FROM ac_units WHERE crew_serial_number = ?", [ac.crew_serial_number]);
+  }).catch((err) => {
+    if (err.code === "ER_ROW_IS_REFERENCED_2") throw httpError(409, "This AC has records now, so it can't be deleted. Edit it instead.");
+    throw err;
+  });
   res.json({ ok: true });
 }));
 
@@ -1075,6 +1116,8 @@ router.get("/api/preventive/reset-status", asyncRoute(async (_req, res) => {
   res.json(await resetStatus());
 }));
 
+// The readable columns first, then every stored column as it is in the
+// database (UTC times), so the file alone can rebuild the records.
 const CSV_COLUMNS = [
   ["Reference", "ref"], ["CREW SR No.", "crew_serial_number"], ["Room No.", "room_number"], ["School", "school"],
   ["In-charge", "in_charge"], ["Service type", "service_type_label"], ["Status", "status_label"],
@@ -1083,7 +1126,9 @@ const CSV_COLUMNS = [
   ["Requester department", "requester_department"], ["Requested on (IST)", "created_at_ist"],
   ["Assigned on (IST)", "assigned_at_ist"], ["Completed on (IST)", "closed_at_ist"],
   ["Receipt file", "receipt_stored_name"], ["Receipt link", "receipt_url"],
+  ...PREVENTIVE_COLUMNS.map((c) => [`db.${c}`, `db_${c}`]),
 ];
+const csvValue = (v) => (v instanceof Date ? v.toISOString() : v);
 function csvCell(v) {
   let s = v === null || v === undefined ? "" : String(v);
   if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; // stop spreadsheet formula injection
@@ -1101,7 +1146,7 @@ router.post("/api/preventive/reset", asyncRoute(async (req, res) => {
   const csv = await withTransaction(async (tx) => {
     const { rows } = await tx.query(
       `SELECT ps.*, a.room_number, a.school, a.in_charge
-         FROM preventive_services ps JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
+         FROM preventive_services ps LEFT JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
         ORDER BY ps.created_at FOR UPDATE`,
     );
     const lines = [CSV_COLUMNS.map(([h]) => csvCell(h)).join(",")];
@@ -1109,17 +1154,24 @@ router.post("/api/preventive/reset", asyncRoute(async (req, res) => {
       const row = {
         ...r, service_type_label: `Preventive Service ${r.service_type}`, status_label: psStatusLabel(r.status),
         created_at_ist: fmt(r.created_at), assigned_at_ist: fmt(r.assigned_at), closed_at_ist: fmt(r.closed_at),
+        ...Object.fromEntries(PREVENTIVE_COLUMNS.map((c) => [`db_${c}`, csvValue(r[c])])),
       };
       lines.push(CSV_COLUMNS.map(([, k]) => csvCell(row[k])).join(","));
     }
     const body = `﻿${lines.join("\r\n")}\r\n`; // BOM so Excel reads UTF-8
-    // Keep a copy on the server before anything is deleted.
+    // Keep a copy on the server before anything is removed.
     fs.writeFileSync(path.join(EXPORT_DIR, fileName), body);
-    await tx.query("DELETE FROM preventive_services");
-    await tx.query(
+    const { insertId: resetId } = await tx.query(
       "INSERT INTO preventive_service_resets (admin_id, admin_name, rows_removed, export_file) VALUES (?,?,?,?)",
       [req.admin.id, req.admin.name, rows.length, fileName],
     );
+    // Move the records to the archive table (same transaction): nothing is lost.
+    const cols = PREVENTIVE_COLUMNS.join(", ");
+    const { rowCount: archived } = await tx.query(
+      `INSERT INTO preventive_services_archive (reset_id, ${cols}) SELECT ?, ${cols} FROM preventive_services`, [resetId],
+    );
+    if (archived !== rows.length) throw new Error(`Archive copied ${archived} of ${rows.length} preventive services; reset cancelled.`);
+    await tx.query("DELETE FROM preventive_services");
     return body;
   });
 

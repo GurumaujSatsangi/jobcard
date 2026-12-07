@@ -73,16 +73,30 @@ export async function createMemo(body, { storeId = null, addedBy }) {
   return memoJson(m);
 }
 
-/** Admin: move to the next memo year; its numbering starts again from 0001. */
-export async function resetMemoYear() {
-  return withTransaction(async (tx) => {
-    const start = (await getMemoYear(tx.query, { lock: true })) + 1;
+/**
+ * Admin: move to the next memo year; its numbering starts from 0001 (or after
+ * the highest number already used in that year, e.g. imported memos, so a
+ * number is never given out twice). `fromYear` is the year the admin saw
+ * (e.g. "2026-27"): if the year has moved on since, nothing changes, so a
+ * double click can't skip a year.
+ */
+export async function resetMemoYear(fromYear) {
+  await withTransaction(async (tx) => {
+    const current = await getMemoYear(tx.query, { lock: true });
+    if (fromYear !== undefined && fromYear !== yearLabel(current)) {
+      throw httpError(409, `The memo year is already ${yearLabel(current)}. Reload to see it.`);
+    }
+    const start = current + 1;
+    const { rows: [{ used }] } = await tx.query(
+      "SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(memo_no, '/', -1) AS UNSIGNED)), 0) AS used FROM store_memos WHERE memo_no LIKE ?",
+      [`WS/${yearLabel(start)}/%`],
+    );
     await tx.query("UPDATE app_settings SET value = ? WHERE name = 'memo_year'", [String(start)]);
     await tx.query(
-      `INSERT INTO arn_counters (prefix, year, last_value) VALUES ('MEMO', ?, 0)
-       ON DUPLICATE KEY UPDATE last_value = 0`,
-      [start],
+      `INSERT INTO arn_counters (prefix, year, last_value) VALUES ('MEMO', ?, ?)
+       ON DUPLICATE KEY UPDATE last_value = GREATEST(last_value, VALUES(last_value))`,
+      [start, Number(used)],
     );
-    return yearLabel(start);
-  }).then(async () => memoStatus());
+  });
+  return memoStatus();
 }

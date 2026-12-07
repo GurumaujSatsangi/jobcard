@@ -188,15 +188,23 @@ router.post("/:token/verify", verifyLimiter, asyncRoute(async (req, res) => {
     [v.id],
   );
   if (!otp) return page("The code has expired or was already used. Please request a new code.");
-  if (otp.attempts >= OTP_MAX_ATTEMPTS) return page("Too many wrong codes. Please request a new code.");
+  // Count the attempt first, atomically: parallel requests can't get more than
+  // OTP_MAX_ATTEMPTS tries between them.
+  const { rowCount: counted } = await query(
+    "UPDATE vacation_otps SET attempts = attempts + 1 WHERE id = ? AND attempts < ? AND used_at IS NULL",
+    [otp.id, OTP_MAX_ATTEMPTS],
+  );
+  if (!counted) return page("Too many wrong codes. Please request a new code.");
   const ok = code.length === 6
     && crypto.timingSafeEqual(Buffer.from(secretHash(`${v.id}:${code}`)), Buffer.from(otp.code_hash));
   if (!ok) {
-    await query("UPDATE vacation_otps SET attempts = attempts + 1 WHERE id = ?", [otp.id]);
-    const left = OTP_MAX_ATTEMPTS - otp.attempts - 1;
+    const { rows: [now] } = await query("SELECT attempts FROM vacation_otps WHERE id = ?", [otp.id]);
+    const left = OTP_MAX_ATTEMPTS - Number(now?.attempts ?? OTP_MAX_ATTEMPTS);
     return page(left > 0 ? `That code is not correct. ${left} attempt${left === 1 ? "" : "s"} left.` : "Too many wrong codes. Please request a new code.");
   }
-  await query("UPDATE vacation_otps SET used_at = UTC_TIMESTAMP(3) WHERE id = ?", [otp.id]);
+  // Use the code up; only one request can do this, so it gives one session.
+  const { rowCount: used } = await query("UPDATE vacation_otps SET used_at = UTC_TIMESTAMP(3) WHERE id = ? AND used_at IS NULL", [otp.id]);
+  if (!used) return page("The code has expired or was already used. Please request a new code.");
   const raw = crypto.randomBytes(32).toString("base64url");
   // The session lasts an hour, but never past the end of the vacation.
   const ends = new Date(Math.min(Date.now() + SESSION_MINUTES * 60_000, istDayStart(dayString(v.end_date), 1).getTime()));

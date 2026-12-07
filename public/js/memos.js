@@ -157,7 +157,9 @@ if (resetBtn) {
     const btn = $("memoResetConfirm");
     btn.disabled = true;
     try {
-      status = await api(`${API}/reset`, { method: "POST" });
+      // The year shown on screen: a second click (or another admin's reset)
+      // is refused instead of moving on another year.
+      status = await api(`${API}/reset`, { method: "POST", body: { fromYear: status.year } });
       renderStatus();
       confirmDialog.hide();
       note(`Memo year is now ${status.year}. The next memo will be ${status.nextNumber}.`);

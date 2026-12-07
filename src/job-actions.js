@@ -34,14 +34,17 @@ export async function assignTechnicians(arn, body) {
   if (!wanted.length) throw httpError(400, "Choose at least one technician.");
 
   const { result, jc, techs, added, removed } = await withTransaction(async (tx) => {
-    const { rows: [jc] } = await tx.query(
+    // Lock only the job card row (a FOR UPDATE on the join would lock the AC
+    // row too, in the opposite order to a new job card submission).
+    const { rows: [lock] } = await tx.query("SELECT id FROM job_cards WHERE arn = ? FOR UPDATE", [arn]);
+    const { rows: [jc] } = lock ? await tx.query(
       `SELECT jc.id, jc.arn, jc.section, jc.status, jc.technician_id, jc.first_name, jc.last_name, jc.contact_number,
               jc.email, jc.department, jc.crew_serial_number, jc.description, jc.lab_in_charge,
               COALESCE(a.room_number, jc.room_number) AS room_number
          FROM job_cards jc LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
-        WHERE jc.arn = ? FOR UPDATE`,
-      [arn],
-    );
+        WHERE jc.id = ?`,
+      [lock.id],
+    ) : { rows: [] };
     if (!jc) throw httpError(404, "Job card not found.");
     if (jc.status === STATUS.CLOSED) throw httpError(409, "This job card is already closed.");
     if (jc.status === STATUS.REJECTED) throw httpError(409, "This job card was rejected.");
@@ -158,7 +161,7 @@ export async function rejectJobCard(arn, body, byName) {
               technician_id = NULL, technician_name = NULL, technician_phone = NULL, technician_amc_name = NULL,
               updated_at = UTC_TIMESTAMP(3)
         WHERE id = ?`,
-      [STATUS.REJECTED, reasonKey, remarks || null, byName, jc.id],
+      [STATUS.REJECTED, reasonKey, remarks || null, String(byName).slice(0, 255), jc.id],
     );
     return { jc, removed };
   });

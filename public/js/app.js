@@ -228,6 +228,13 @@ import { openQrScanner } from "/js/qr-scan.js";
   const form = $("#jobCardForm");
   if (!form) return;
 
+  // Sent with the application so a double click or a retry can't create it twice.
+  const newSubmissionKey = () => (window.crypto?.randomUUID
+    ? crypto.randomUUID()
+    : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+      (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16)));
+  let submissionKey = newSubmissionKey();
+
   const itemTypeGroup = $("#itemTypeGroup");
   const crewGroup = $("#crewGroup");
   const crewInput = $("#crewSerialNumber");
@@ -501,11 +508,13 @@ import { openQrScanner } from "/js/qr-scan.js";
     const fd = new FormData(form);
     fd.delete("attachments");
     selectedFiles.forEach((f) => fd.append("attachments", f));
+    fd.append("submissionKey", submissionKey);
 
     const btn = $("#jobCardSubmitBtn");
     setLoading(btn, true, "Submitting…");
     try {
       const { arn } = await api("/api/job-cards", { method: "POST", body: fd });
+      submissionKey = newSubmissionKey(); // the next application is a new one
       saveDetails();
       $("#successArn").textContent = arn;
       form.hidden = true;
@@ -524,6 +533,7 @@ import { openQrScanner } from "/js/qr-scan.js";
   });
 
   function resetJobCard() {
+    submissionKey = newSubmissionKey();
     form.reset();
     clearErrors();
     selectedFiles = [];

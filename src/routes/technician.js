@@ -31,7 +31,7 @@ const RECEIPT_MIME = IMAGE_MIME;
 const receiptUpload = multer({
   storage: multer.diskStorage({
     destination: RECEIPT_DIR,
-    filename: (_req, file, cb) => cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`),
+    filename: (_req, file, cb) => cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase().slice(0, 10)}`),
   }),
   limits: { fileSize: 15 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => cb(null, RECEIPT_MIME.has(file.mimetype)),
@@ -289,7 +289,7 @@ router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
         await tx.query(
           `INSERT INTO job_card_attachments (job_card_id, original_name, stored_name, mime_type, size_bytes, kind)
            VALUES (?, ?, ?, ?, ?, 'SIGNED_RECEIPT')`,
-          [rows[0].id, file.originalname, `receipts/${file.filename}`, file.mimetype, file.size],
+          [rows[0].id, file.originalname.slice(0, 255), `receipts/${file.filename}`, file.mimetype, file.size],
         );
         return true;
       });
@@ -328,7 +328,7 @@ router.post("/preventive-services/:ref/receipt", requireTechnician, (req, res, n
             SET status = ?, closed_at = UTC_TIMESTAMP(3),
                 receipt_original_name = ?, receipt_stored_name = ?, receipt_mime_type = ?, receipt_size_bytes = ?
           WHERE ref = ? AND ${OWN_PS_SQL.replaceAll("ps.", "")} AND status = ?`,
-        [PS_STATUS.CLOSED, file.originalname, `receipts/${file.filename}`, file.mimetype, file.size,
+        [PS_STATUS.CLOSED, file.originalname.slice(0, 255), `receipts/${file.filename}`, file.mimetype, file.size,
          ref, req.technician.id, req.technician.id, PS_STATUS.ASSIGNED],
       );
       if (!rowCount) {

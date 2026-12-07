@@ -17,13 +17,54 @@ export const pool = mysql.createPool({
   dateStrings: ["DATE"], // plain DATE columns come back as "YYYY-MM-DD"
   connectionLimit: Number(process.env.DB_POOL_SIZE || 10),
   waitForConnections: true,
+  // Requests beyond this wait in line get an error at once instead of piling up.
+  queueLimit: Number(process.env.DB_QUEUE_LIMIT || 100),
+  connectTimeout: 10_000,
+  // The host closes connections idle for 30 s (wait_timeout); drop them
+  // ourselves first so a request never gets one the server already closed.
+  idleTimeout: 20_000,
+  maxIdle: 2,
   enableKeepAlive: true,
   ...(process.env.DB_SSL === "true" ? { ssl: { rejectUnauthorized: true } } : {}),
 });
 
-pool.on("connection", (conn) => {
-  conn.query("SET time_zone = '+00:00'");
-});
+// Every connection is set up before its first use (and the setup is checked):
+// - UTC, because the server's own time zone is IST and DEFAULT
+//   CURRENT_TIMESTAMP columns use the session time zone;
+// - strict mode, so a value that doesn't fit is an error instead of being cut off;
+// - a row-lock wait of 15 s and (MariaDB) a 60 s limit per statement, so a
+//   stuck query fails fast instead of holding up every request behind it.
+const LOCK_WAIT_SECONDS = 15;
+export const STATEMENT_SECONDS = 60;
+const SESSION_SQL =
+  "SET time_zone = '+00:00', "
+  + "sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION', "
+  + `innodb_lock_wait_timeout = ${LOCK_WAIT_SECONDS}`;
+const prepared = new WeakSet();
+
+async function prepare(conn) {
+  const core = conn.connection ?? conn;
+  if (prepared.has(core)) return;
+  await conn.query(SESSION_SQL);
+  try {
+    await conn.query(`SET max_statement_time = ${STATEMENT_SECONDS}`); // MariaDB only
+  } catch (err) {
+    if (err.code !== "ER_UNKNOWN_SYSTEM_VARIABLE") throw err;
+  }
+  prepared.add(core);
+}
+
+/** A pooled connection with the session settings above applied. Release it when done. */
+export async function getConnection() {
+  const conn = await pool.getConnection();
+  try {
+    await prepare(conn);
+  } catch (err) {
+    conn.destroy();
+    throw err;
+  }
+  return conn;
+}
 
 // Scripts end with pool.end(): close the Redis connection too, so they exit.
 const endPool = pool.end.bind(pool);
@@ -40,10 +81,44 @@ async function run(conn, sql, params = []) {
   return { rows: [], rowCount: result.affectedRows, insertId: result.insertId };
 }
 
+// A connection the server closed. Safe to retry only for reads.
+const LOST = new Set(["PROTOCOL_CONNECTION_LOST", "ECONNRESET", "EPIPE", "ER_SERVER_SHUTDOWN"]);
+const isRead = (sql) => /^\s*(SELECT|SHOW|EXPLAIN)\b/i.test(sql);
+// Lock conflicts: the whole transaction can simply be run again.
+const RETRYABLE = new Set(["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT"]);
+const BUSY = new Set([...RETRYABLE, "ER_QUERY_TIMEOUT", "POOL_ENQUEUELIMIT", "ER_CON_COUNT_ERROR", "ER_TOO_MANY_USER_CONNECTIONS"]);
+// By number too: 1969 is MariaDB's "max_statement_time exceeded", 3024 MySQL's.
+const BUSY_ERRNO = new Set([1040, 1203, 1205, 1213, 1969, 3024]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Turn "the database is busy" errors into a clear 503 for the user.
+function friendly(err) {
+  if ((BUSY.has(err?.code) || BUSY_ERRNO.has(err?.errno)) && !err.expose) {
+    Object.assign(err, { status: 503, expose: true, message: "The system is busy right now. Please try again in a moment." });
+  }
+  return err;
+}
+
+// One statement on its own connection; a read on a dropped connection is tried once more.
+async function direct(sql, params) {
+  for (let attempt = 1; ; attempt++) {
+    const conn = await getConnection().catch((err) => { throw friendly(err); });
+    try {
+      const out = await run(conn, sql, params);
+      conn.release();
+      return out;
+    } catch (err) {
+      if (LOST.has(err.code)) conn.destroy(); else conn.release();
+      if (attempt < 2 && LOST.has(err.code) && isRead(sql)) continue;
+      throw friendly(err);
+    }
+  }
+}
+
 // Outside a transaction every statement commits at once, so a change bumps
 // the versions of its tables right away (see cache.js).
 export async function query(sql, params) {
-  const out = await run(pool, sql, params);
+  const out = await direct(sql, params);
   const changed = writtenTables(sql, out.rowCount);
   if (changed) await bumpTables(changed);
   return out;
@@ -54,14 +129,28 @@ export async function query(sql, params) {
  * cached copy is only used while none of the tables in the SQL has changed.
  * Never use it for SQL that depends on the clock (NOW(), UTC_TIMESTAMP()...).
  */
-export const cachedQuery = (sql, params = []) => cachedSql(sql, params, () => run(pool, sql, params));
+export const cachedQuery = (sql, params = []) => cachedSql(sql, params, () => direct(sql, params));
 
 // Runs fn inside a transaction on one connection. fn gets { query }.
 // Commits if fn resolves, rolls back if it throws. Changed tables are marked
-// in the cache only after the commit.
-export async function withTransaction(fn) {
-  const conn = await pool.getConnection();
+// in the cache only after the commit. A deadlock or lock-wait timeout runs the
+// whole transaction again (up to 3 tries), so fn must only change the
+// database (or do things that are safe to repeat, like writing the same file).
+export async function withTransaction(fn, { tries = 3 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await transactionOnce(fn);
+    } catch (err) {
+      if (!RETRYABLE.has(err.code) || attempt >= tries) throw friendly(err);
+      await sleep(40 * attempt + Math.floor(Math.random() * 60));
+    }
+  }
+}
+
+async function transactionOnce(fn) {
+  const conn = await getConnection();
   const changed = new Set();
+  let broken = false;
   try {
     await conn.beginTransaction();
     const result = await fn({
@@ -75,10 +164,11 @@ export async function withTransaction(fn) {
     if (changed.size) await bumpTables([...changed]);
     return result;
   } catch (err) {
-    await conn.rollback().catch(() => {});
+    broken = LOST.has(err.code);
+    if (!broken) await conn.rollback().catch(() => {});
     throw err;
   } finally {
-    conn.release();
+    if (broken) conn.destroy(); else conn.release();
   }
 }
 
@@ -495,14 +585,141 @@ const SCHEMA = [
      added_by_store_id INT UNSIGNED,
      added_by_name     VARCHAR(255) NOT NULL,
      created_at        DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-     KEY store_memos_date_idx (memo_date),
+     KEY store_memos_date_id_idx (memo_date, id),
      CONSTRAINT store_memos_store_fk FOREIGN KEY (added_by_store_id)
        REFERENCES store_accounts (id) ON DELETE SET NULL
    ) ${TABLE_OPTS}`,
+
+  // Admin stock corrections ("edit quantity"), kept as an audit trail.
+  `CREATE TABLE IF NOT EXISTS inventory_adjustments (
+     id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     item_id       INT UNSIGNED NOT NULL,
+     old_quantity  DECIMAL(14,3) NOT NULL,
+     new_quantity  DECIMAL(14,3) NOT NULL,
+     reason        VARCHAR(500) NULL,
+     admin_id      INT UNSIGNED NULL,
+     admin_name    VARCHAR(255) NOT NULL,
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     KEY inventory_adjustments_item_idx (item_id),
+     CONSTRAINT inventory_adjustments_item_fk FOREIGN KEY (item_id) REFERENCES inventory_items (id)
+   ) ${TABLE_OPTS}`,
+
+  // Vacation mode: a temporary link (one per vacation) that shows all job
+  // cards submitted between two dates. Opening it needs an email OTP; a
+  // verified visitor gets a one-hour session.
+  `CREATE TABLE IF NOT EXISTS vacations (
+     id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     token         CHAR(43)     NOT NULL,
+     email         VARCHAR(255) NOT NULL,
+     start_date    DATE         NOT NULL,
+     end_date      DATE         NOT NULL,
+     admin_id      INT UNSIGNED NULL,
+     created_by    VARCHAR(255) NOT NULL,
+     email_status  VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
+     revoked_at    DATETIME(3)  NULL,
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     UNIQUE KEY vacations_token_uq (token)
+   ) ${TABLE_OPTS}`,
+  `CREATE TABLE IF NOT EXISTS vacation_otps (
+     id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     vacation_id   INT UNSIGNED NOT NULL,
+     code_hash     CHAR(64)     NOT NULL,
+     attempts      TINYINT UNSIGNED NOT NULL DEFAULT 0,
+     expires_at    DATETIME(3)  NOT NULL,
+     used_at       DATETIME(3)  NULL,
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     KEY vacation_otps_vac_idx (vacation_id),
+     CONSTRAINT vacation_otps_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
+   ) ${TABLE_OPTS}`,
+  `CREATE TABLE IF NOT EXISTS vacation_sessions (
+     id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     vacation_id   INT UNSIGNED NOT NULL,
+     token_hash    CHAR(64)     NOT NULL,
+     expires_at    DATETIME(3)  NOT NULL,
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     UNIQUE KEY vacation_sessions_token_uq (token_hash),
+     CONSTRAINT vacation_sessions_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
+   ) ${TABLE_OPTS}`,
+
+  // Schema updates that have finished (see initDb).
+  `CREATE TABLE IF NOT EXISTS schema_migrations (
+     id          VARCHAR(64) NOT NULL PRIMARY KEY,
+     applied_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+   ) ${TABLE_OPTS}`,
+
+  // Preventive services removed by the yearly reset are moved here (with the
+  // reset they belong to) instead of being deleted, so nothing is lost.
+  `CREATE TABLE IF NOT EXISTS preventive_services_archive (
+     archive_id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     reset_id              INT UNSIGNED NOT NULL,
+     id                    INT UNSIGNED NOT NULL,
+     ref                   VARCHAR(32)  NOT NULL,
+     crew_serial_number    VARCHAR(32)  NOT NULL,
+     service_type          TINYINT UNSIGNED NOT NULL,
+     status                VARCHAR(32)  NOT NULL,
+     requested_by_admin_id INT UNSIGNED,
+     requester_name        VARCHAR(255) NOT NULL,
+     requester_email       VARCHAR(255) NOT NULL,
+     requester_contact     VARCHAR(32)  NOT NULL,
+     requester_department  VARCHAR(255) NOT NULL,
+     technician_id         INT UNSIGNED NULL,
+     technician_name       VARCHAR(255) NOT NULL,
+     technician_phone      VARCHAR(32)  NOT NULL DEFAULT '',
+     assigned_at           DATETIME(3)  NOT NULL,
+     closed_at             DATETIME(3),
+     receipt_original_name VARCHAR(255),
+     receipt_stored_name   VARCHAR(255),
+     receipt_mime_type     VARCHAR(100),
+     receipt_size_bytes    INT UNSIGNED,
+     receipt_url           VARCHAR(500),
+     created_at            DATETIME(3)  NOT NULL,
+     archived_at           DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     KEY preventive_archive_reset_idx (reset_id),
+     KEY preventive_archive_ref_idx (ref),
+     KEY preventive_archive_ac_idx (crew_serial_number, service_type)
+   ) ${TABLE_OPTS}`,
 ];
 
+// ---------- schema updates ("migrations") ----------
+//
+// initDb() brings the database up to date. It runs at start-up unless
+// RUN_MIGRATIONS=false (set that on a development PC that is connected to the
+// live database, so a local start never changes the live schema; then run
+// `npm run migrate` on purpose, or let the live server do it when deployed).
+//
+// - Only one process at a time (a MySQL named lock), so two starts can't race.
+// - Runs on one connection with no statement time limit.
+// - One-off steps are recorded in schema_migrations once they have finished,
+//   and every step can be run again, so a start that failed half-way just
+//   carries on next time.
+
+let migrationConn = null;
+const MIGRATION_LOCK = "jobcard_schema_update";
+
+// Runs a statement on the migration connection (or the pool outside initDb).
+async function q(sql, params) {
+  if (!migrationConn) return query(sql, params);
+  const out = await run(migrationConn, sql, params);
+  const changed = writtenTables(sql, out.rowCount);
+  if (changed) await bumpTables(changed);
+  return out;
+}
+
+// A transaction on the migration connection.
+async function migrationTx(fn) {
+  await q("START TRANSACTION");
+  try {
+    const result = await fn(q);
+    await q("COMMIT");
+    return result;
+  } catch (err) {
+    await q("ROLLBACK").catch(() => {});
+    throw err;
+  }
+}
+
 async function columnExists(table, column) {
-  const { rows } = await query(
+  const { rows } = await q(
     `SELECT COUNT(*) AS n FROM information_schema.columns
       WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
     [table, column],
@@ -510,14 +727,116 @@ async function columnExists(table, column) {
   return Number(rows[0].n) > 0;
 }
 
-export async function initDb() {
+async function tableExists(table) {
+  const { rows } = await q(
+    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", [table],
+  );
+  return Number(rows[0].n) > 0;
+}
+
+async function indexExists(table, index) {
+  const { rows } = await q(
+    "SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
+    [table, index],
+  );
+  return Number(rows[0].n) > 0;
+}
+
+async function checkExists(name) {
+  const { rows } = await q(
+    "SELECT COUNT(*) AS n FROM information_schema.check_constraints WHERE constraint_schema = DATABASE() AND constraint_name = ?",
+    [name],
+  );
+  return Number(rows[0].n) > 0;
+}
+
+async function addIndex(table, name, definition) {
+  if (!(await indexExists(table, name))) await q(`ALTER TABLE ${table} ADD ${definition}`);
+}
+
+// One-off steps, in order. Each id is recorded when its step has finished.
+const ONCE = [
+  "2026-12-job-card-technicians-backfill",
+  "2026-12-memo-no-required",
+  "2026-12-indexes",
+  "2026-12-technician-mobile-unique",
+  "2026-12-check-constraints",
+];
+
+async function done(id) {
+  const { rows } = await q("SELECT 1 FROM schema_migrations WHERE id = ?", [id]);
+  return rows.length > 0;
+}
+
+// Runs step `id` unless it has already finished. A step returns false when it
+// could not finish yet (e.g. data must be fixed first); it is tried next start.
+async function once(id, step) {
+  if (!ONCE.includes(id)) throw new Error(`Unknown migration ${id}`);
+  if (await done(id)) return;
+  const finished = await step();
+  if (finished !== false) await q("INSERT IGNORE INTO schema_migrations (id) VALUES (?)", [id]);
+}
+
+// Rules the database enforces itself (the app checks them too).
+const JOB_STATUSES = ["APPLICATION SUBMITTED", "TECHNICIAN ASSIGNED", "MATERIAL ISSUED BY STORE IN-CHARGE", "APPLICATION CLOSED", "APPLICATION REJECTED"];
+const CHECKS = [
+  ["inventory_items", "inventory_items_qty_chk", "quantity >= 0"],
+  ["inventory_purchases", "inventory_purchases_qty_chk", "quantity > 0"],
+  ["material_issue_items", "material_issue_items_qty_chk", "quantity > 0"],
+  ["inventory_adjustments", "inventory_adjustments_qty_chk", "new_quantity >= 0"],
+  ["job_cards", "job_cards_status_chk", `status IN (${JOB_STATUSES.map((s) => `'${s}'`).join(", ")})`],
+  ["preventive_services", "preventive_services_type_chk", "service_type BETWEEN 1 AND 4"],
+  ["preventive_services", "preventive_services_status_chk", "status IN ('ASSIGNED', 'CLOSED')"],
+  ["technician_accounts", "technician_role_chk", "role IN ('PARENT', 'CHILD')"],
+  ["technician_accounts", "technician_contact_display_chk", "contact_display IN ('MOBILE', 'EXTENSION')"],
+  ["technician_accounts", "technician_staff_type_chk", "staff_type IN ('IACS', 'AMC', 'AGENCY')"],
+];
+
+// Columns of preventive_services, copied to preventive_services_archive by the yearly reset.
+export const PREVENTIVE_COLUMNS = [
+  "id", "ref", "crew_serial_number", "service_type", "status", "requested_by_admin_id", "requester_name",
+  "requester_email", "requester_contact", "requester_department", "technician_id", "technician_name",
+  "technician_phone", "assigned_at", "closed_at", "receipt_original_name", "receipt_stored_name",
+  "receipt_mime_type", "receipt_size_bytes", "receipt_url", "created_at",
+];
+
+/** True when this database is missing schema updates this code expects. */
+export async function schemaBehind() {
+  if (!(await tableExists("schema_migrations"))) return true;
+  const { rows } = await q("SELECT id FROM schema_migrations");
+  const have = new Set(rows.map((r) => r.id));
+  return ONCE.some((id) => !have.has(id));
+}
+
+export async function initDb({ force = false } = {}) {
+  if (!force && /^(false|0|no|off)$/i.test(process.env.RUN_MIGRATIONS?.trim() ?? "")) {
+    if (await schemaBehind().catch(() => false)) {
+      console.warn("The database schema is older than this code. Schema updates are off here (RUN_MIGRATIONS=false); run `npm run migrate` when it is safe to update this database.");
+    }
+    return;
+  }
+  const conn = await getConnection();
+  try {
+    try { await conn.query("SET max_statement_time = 0"); } catch { /* MySQL: no such setting */ }
+    const [[{ got }]] = await conn.query("SELECT GET_LOCK(?, 120) AS got", [MIGRATION_LOCK]);
+    if (Number(got) !== 1) throw new Error("Another process is updating the database schema. Try again in a minute.");
+    migrationConn = conn;
+    try {
+      await migrate();
+    } finally {
+      migrationConn = null;
+      await conn.query("SELECT RELEASE_LOCK(?)", [MIGRATION_LOCK]).catch(() => {});
+    }
+  } finally {
+    conn.destroy(); // its session settings differ from the pool's
+  }
+}
+
+async function migrate() {
   // arn_counters first had only (year, last_value); add the prefix so
   // preventive services get their own PS numbers. Existing rows become "JC".
-  const { rows: hasCounters } = await query(
-    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'arn_counters'",
-  );
-  if (Number(hasCounters[0].n) && !(await columnExists("arn_counters", "prefix"))) {
-    await query(
+  if ((await tableExists("arn_counters")) && !(await columnExists("arn_counters", "prefix"))) {
+    await q(
       `ALTER TABLE arn_counters
          ADD COLUMN prefix VARCHAR(8) NOT NULL DEFAULT 'JC' FIRST,
          DROP PRIMARY KEY,
@@ -525,12 +844,12 @@ export async function initDb() {
     );
   }
 
-  for (const statement of SCHEMA) await query(statement);
+  for (const statement of SCHEMA) await q(statement);
 
   // Technicians: IACS or AMC staff (with the AMC's name), mobile number and
   // Telegram link. `phone` keeps holding the (now optional) extension.
   if (!(await columnExists("technician_accounts", "staff_type"))) {
-    await query(
+    await q(
       `ALTER TABLE technician_accounts
          ADD COLUMN staff_type VARCHAR(8) NOT NULL DEFAULT 'IACS' AFTER name,
          ADD COLUMN amc_name VARCHAR(120) NULL AFTER staff_type,
@@ -541,7 +860,7 @@ export async function initDb() {
   // Parent / child technicians. A parent signs in (passcode) and has Telegram;
   // a child has no passcode, and its jobs show in the parent's login.
   if (!(await columnExists("technician_accounts", "role"))) {
-    await query(
+    await q(
       `ALTER TABLE technician_accounts
          ADD COLUMN role VARCHAR(8) NOT NULL DEFAULT 'PARENT' AFTER section,
          ADD COLUMN parent_id INT UNSIGNED NULL AFTER role,
@@ -553,36 +872,32 @@ export async function initDb() {
   }
   // Which contact of a technician the indentor's email shows: MOBILE or EXTENSION.
   if (!(await columnExists("technician_accounts", "contact_display"))) {
-    await query("ALTER TABLE technician_accounts ADD COLUMN contact_display VARCHAR(10) NOT NULL DEFAULT 'MOBILE' AFTER phone");
+    await q("ALTER TABLE technician_accounts ADD COLUMN contact_display VARCHAR(10) NOT NULL DEFAULT 'MOBILE' AFTER phone");
   }
   // A job card can have several technicians. job_cards.technician_id keeps the
-  // lead one; existing assignments are copied over once.
-  const { rows: [{ n: hasJct }] } = await query(
-    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'job_card_technicians'",
+  // lead one; existing assignments are copied over once (INSERT IGNORE, so a
+  // copy interrupted half-way simply completes on the next start).
+  await q(
+    `CREATE TABLE IF NOT EXISTS job_card_technicians (
+       job_card_id    INT UNSIGNED NOT NULL,
+       technician_id  INT UNSIGNED NOT NULL,
+       sort_order     SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+       assigned_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+       PRIMARY KEY (job_card_id, technician_id),
+       KEY job_card_technicians_tech_idx (technician_id),
+       CONSTRAINT job_card_technicians_job_fk FOREIGN KEY (job_card_id) REFERENCES job_cards (id) ON DELETE CASCADE,
+       CONSTRAINT job_card_technicians_tech_fk FOREIGN KEY (technician_id) REFERENCES technician_accounts (id)
+     ) ${TABLE_OPTS}`,
   );
-  if (!Number(hasJct)) {
-    await query(
-      `CREATE TABLE job_card_technicians (
-         job_card_id    INT UNSIGNED NOT NULL,
-         technician_id  INT UNSIGNED NOT NULL,
-         sort_order     SMALLINT UNSIGNED NOT NULL DEFAULT 0,
-         assigned_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-         PRIMARY KEY (job_card_id, technician_id),
-         KEY job_card_technicians_tech_idx (technician_id),
-         CONSTRAINT job_card_technicians_job_fk FOREIGN KEY (job_card_id) REFERENCES job_cards (id) ON DELETE CASCADE,
-         CONSTRAINT job_card_technicians_tech_fk FOREIGN KEY (technician_id) REFERENCES technician_accounts (id)
-       ) ${TABLE_OPTS}`,
-    );
-    await query(
-      `INSERT INTO job_card_technicians (job_card_id, technician_id, assigned_at)
-       SELECT id, technician_id, COALESCE(assigned_at, created_at) FROM job_cards WHERE technician_id IS NOT NULL`,
-    );
-  }
+  await once("2026-12-job-card-technicians-backfill", () => q(
+    `INSERT IGNORE INTO job_card_technicians (job_card_id, technician_id, assigned_at)
+     SELECT id, technician_id, COALESCE(assigned_at, created_at) FROM job_cards WHERE technician_id IS NOT NULL`,
+  ));
 
   // Non-AC job cards: Room / Lab number (Electrical, Intercom) and the
   // Faculty / Guide / Lab In-Charge (all sections except AC).
   if (!(await columnExists("job_cards", "lab_in_charge"))) {
-    await query(
+    await q(
       `ALTER TABLE job_cards
          ADD COLUMN room_number VARCHAR(64) NULL AFTER details_correct,
          ADD COLUMN lab_in_charge VARCHAR(255) NULL AFTER room_number`,
@@ -590,13 +905,18 @@ export async function initDb() {
   }
   // Job cards keep the AMC name of the technician as it was when assigned.
   if (!(await columnExists("job_cards", "technician_amc_name"))) {
-    await query("ALTER TABLE job_cards ADD COLUMN technician_amc_name VARCHAR(120) NULL AFTER technician_phone");
+    await q("ALTER TABLE job_cards ADD COLUMN technician_amc_name VARCHAR(120) NULL AFTER technician_phone");
+  }
+  // A submission key sent with each new job card form, so a double click or a
+  // retry returns the first job card instead of creating a second one.
+  if (!(await columnExists("job_cards", "submission_key"))) {
+    await q("ALTER TABLE job_cards ADD COLUMN submission_key CHAR(36) NULL, ADD UNIQUE KEY job_cards_submission_uq (submission_key)");
   }
 
   // Purchase records imported from the old record book link to their PO /
   // invoice on Google Drive instead of an uploaded file.
   if (!(await columnExists("inventory_purchases", "po_url"))) {
-    await query(
+    await q(
       `ALTER TABLE inventory_purchases
          ADD COLUMN po_url VARCHAR(500) NULL AFTER po_file_mime,
          ADD COLUMN invoice_url VARCHAR(500) NULL AFTER invoice_file_mime`,
@@ -608,57 +928,45 @@ export async function initDb() {
   // the old data has a few repeats of the same AC + service number. New
   // services are still checked for repeats when they are raised.
   if (!(await columnExists("preventive_services", "receipt_url"))) {
-    await query(
+    await q(
       `ALTER TABLE preventive_services
          MODIFY technician_id INT UNSIGNED NULL,
          MODIFY technician_phone VARCHAR(32) NOT NULL DEFAULT '',
-         ADD COLUMN receipt_url VARCHAR(500) NULL AFTER receipt_size_bytes,
-         ADD KEY preventive_services_ac_type_idx (crew_serial_number, service_type)`,
+         ADD COLUMN receipt_url VARCHAR(500) NULL AFTER receipt_size_bytes`,
     );
-    await query("ALTER TABLE preventive_services DROP INDEX preventive_services_ac_type_uq");
+  }
+  await addIndex("preventive_services", "preventive_services_ac_type_idx", "KEY preventive_services_ac_type_idx (crew_serial_number, service_type)");
+  if (await indexExists("preventive_services", "preventive_services_ac_type_uq")) {
+    await q("ALTER TABLE preventive_services DROP INDEX preventive_services_ac_type_uq");
   }
 
   // Memos got numbers (WS/2026-27/0001) after the table was first created.
-  // Older memos are numbered in the order they were saved, in the memo year
-  // of their memo date.
+  // A memo without a number (older memos, or one saved by an older version
+  // of the portal) gets the next number of the memo year of its memo date.
   if (!(await columnExists("store_memos", "memo_no"))) {
-    await query("ALTER TABLE store_memos ADD COLUMN memo_no VARCHAR(32) NULL AFTER id, ADD UNIQUE KEY store_memos_no_uq (memo_no)");
-    const { rows: old } = await query("SELECT id, memo_date FROM store_memos ORDER BY created_at, id");
-    for (const m of old) {
-      const [y, mo] = m.memo_date.split("-").map(Number);
-      const start = mo >= 4 ? y : y - 1;
-      await withTransaction(async (tx) => {
-        const n = await nextArnNumber(tx, start, "MEMO");
-        await tx.query("UPDATE store_memos SET memo_no = ? WHERE id = ?",
-          [`WS/${start}-${String((start + 1) % 100).padStart(2, "0")}/${String(n).padStart(4, "0")}`, m.id]);
-      });
-    }
+    await q("ALTER TABLE store_memos ADD COLUMN memo_no VARCHAR(32) NULL AFTER id, ADD UNIQUE KEY store_memos_no_uq (memo_no)");
   }
+  const { rows: unnumbered } = await q("SELECT id, memo_date FROM store_memos WHERE memo_no IS NULL ORDER BY created_at, id");
+  for (const m of unnumbered) {
+    const [y, mo] = String(m.memo_date).split("-").map(Number);
+    const start = mo >= 4 ? y : y - 1;
+    await migrationTx(async (tq) => {
+      const n = await nextArnNumber({ query: tq }, start, "MEMO");
+      await tq("UPDATE store_memos SET memo_no = ? WHERE id = ? AND memo_no IS NULL",
+        [`WS/${start}-${String((start + 1) % 100).padStart(2, "0")}/${String(n).padStart(4, "0")}`, m.id]);
+    });
+    console.log(`Memo id ${m.id} numbered.`);
+  }
+  await once("2026-12-memo-no-required", () => q("ALTER TABLE store_memos MODIFY memo_no VARCHAR(32) NOT NULL"));
 
   // inventory_items got a make/brand column after it was first created.
   if (!(await columnExists("inventory_items", "make"))) {
-    await query("ALTER TABLE inventory_items ADD COLUMN make VARCHAR(120) AFTER item_name");
+    await q("ALTER TABLE inventory_items ADD COLUMN make VARCHAR(120) AFTER item_name");
   }
-
-  // Admin stock corrections ("edit quantity"), kept as an audit trail.
-  await query(
-    `CREATE TABLE IF NOT EXISTS inventory_adjustments (
-       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-       item_id       INT UNSIGNED NOT NULL,
-       old_quantity  DECIMAL(14,3) NOT NULL,
-       new_quantity  DECIMAL(14,3) NOT NULL,
-       reason        VARCHAR(500) NULL,
-       admin_id      INT UNSIGNED NULL,
-       admin_name    VARCHAR(255) NOT NULL,
-       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-       KEY inventory_adjustments_item_idx (item_id),
-       CONSTRAINT inventory_adjustments_item_fk FOREIGN KEY (item_id) REFERENCES inventory_items (id)
-     ) ${TABLE_OPTS}`,
-  );
 
   // Job cards rejected by an admin (duplicate, wrong section, indentor's request).
   if (!(await columnExists("job_cards", "rejected_at"))) {
-    await query(
+    await q(
       `ALTER TABLE job_cards
          ADD COLUMN rejected_at DATETIME(3) NULL,
          ADD COLUMN rejection_reason VARCHAR(32) NULL,
@@ -667,51 +975,44 @@ export async function initDb() {
     );
   }
 
-  // Vacation mode: a temporary link (one per vacation) that shows all job
-  // cards submitted between two dates. Opening it needs an email OTP; a
-  // verified visitor gets a one-hour session.
-  await query(
-    `CREATE TABLE IF NOT EXISTS vacations (
-       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-       token         CHAR(43)     NOT NULL,
-       email         VARCHAR(255) NOT NULL,
-       start_date    DATE         NOT NULL,
-       end_date      DATE         NOT NULL,
-       admin_id      INT UNSIGNED NULL,
-       created_by    VARCHAR(255) NOT NULL,
-       email_status  VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
-       revoked_at    DATETIME(3)  NULL,
-       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-       UNIQUE KEY vacations_token_uq (token)
-     ) ${TABLE_OPTS}`,
-  );
-  await query(
-    `CREATE TABLE IF NOT EXISTS vacation_otps (
-       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-       vacation_id   INT UNSIGNED NOT NULL,
-       code_hash     CHAR(64)     NOT NULL,
-       attempts      TINYINT UNSIGNED NOT NULL DEFAULT 0,
-       expires_at    DATETIME(3)  NOT NULL,
-       used_at       DATETIME(3)  NULL,
-       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-       KEY vacation_otps_vac_idx (vacation_id),
-       CONSTRAINT vacation_otps_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
-     ) ${TABLE_OPTS}`,
-  );
-  await query(
-    `CREATE TABLE IF NOT EXISTS vacation_sessions (
-       id            INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-       vacation_id   INT UNSIGNED NOT NULL,
-       token_hash    CHAR(64)     NOT NULL,
-       expires_at    DATETIME(3)  NOT NULL,
-       created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-       UNIQUE KEY vacation_sessions_token_uq (token_hash),
-       CONSTRAINT vacation_sessions_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
-     ) ${TABLE_OPTS}`,
-  );
+  // Indexes for the lists sorted by date (job cards, memos) and the admin's
+  // login history filters.
+  await once("2026-12-indexes", async () => {
+    await addIndex("job_cards", "job_cards_created_idx", "KEY job_cards_created_idx (created_at)");
+    await addIndex("store_memos", "store_memos_date_id_idx", "KEY store_memos_date_id_idx (memo_date, id)");
+    if (await indexExists("store_memos", "store_memos_date_idx")) await q("ALTER TABLE store_memos DROP INDEX store_memos_date_idx");
+    await addIndex("login_events", "login_events_event_idx", "KEY login_events_event_idx (event, id)");
+  });
 
-  // The first version of ac_units had only a few columns. `npm run import:ac`
-  // upgrades it; until then, warn instead of failing later with odd SQL errors.
+  // One technician account per mobile number.
+  await once("2026-12-technician-mobile-unique", async () => {
+    if (await indexExists("technician_accounts", "technician_mobile_uq")) return true;
+    const { rows: dups } = await q("SELECT mobile FROM technician_accounts WHERE mobile IS NOT NULL GROUP BY mobile HAVING COUNT(*) > 1");
+    if (dups.length) {
+      console.warn(`Technician mobile numbers used more than once (${dups.map((d) => d.mobile).join(", ")}): fix them in the admin panel; the unique rule is added on a later start.`);
+      return false;
+    }
+    await q("ALTER TABLE technician_accounts ADD UNIQUE KEY technician_mobile_uq (mobile)");
+    return true;
+  });
+
+  // CHECK rules (MariaDB 10.2+ / MySQL 8.0.16+ enforce them). A rule that
+  // existing rows break is skipped with a warning and tried again next start.
+  await once("2026-12-check-constraints", async () => {
+    let all = true;
+    for (const [table, name, expr] of CHECKS) {
+      if (await checkExists(name)) continue;
+      const { rows: [{ n }] } = await q(`SELECT COUNT(*) AS n FROM ${table} WHERE NOT (${expr})`);
+      if (Number(n)) {
+        console.warn(`${n} row(s) of ${table} break the rule ${expr}; the rule is not added yet.`);
+        all = false;
+        continue;
+      }
+      await q(`ALTER TABLE ${table} ADD CONSTRAINT ${name} CHECK (${expr})`);
+    }
+    return all;
+  });
+
   if (await acUnitsNeedsUpgrade()) {
     console.warn("ac_units uses the old layout. Run `npm run import:ac -- <path to AC data sheet .csv>` to upgrade and load it.");
   }

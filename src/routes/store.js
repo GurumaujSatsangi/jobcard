@@ -91,6 +91,11 @@ router.get("/", (_req, res) => res.render("store/dashboard", { title: "Store", h
 // ---------- data ----------
 
 async function loadJobCard(q, arn, { lock = false } = {}) {
+  if (lock) {
+    // Lock only the job card row, not the joined AC row (see job-actions.js).
+    const { rows: [row] } = await q("SELECT id FROM job_cards WHERE arn = ? FOR UPDATE", [arnFromParam(arn)]);
+    if (!row) return null;
+  }
   const { rows: [jc] } = await q(
     `SELECT jc.id, jc.arn, jc.first_name, jc.last_name, jc.department, jc.section, jc.status,
             jc.crew_serial_number, jc.description, jc.assigned_at,
@@ -98,7 +103,7 @@ async function loadJobCard(q, arn, { lock = false } = {}) {
             COALESCE(a.room_number, jc.room_number) AS room_number, COALESCE(a.in_charge, jc.lab_in_charge) AS in_charge
        FROM job_cards jc
        LEFT JOIN ac_units a ON a.crew_serial_number = jc.crew_serial_number
-      WHERE jc.arn = ? ${lock ? "FOR UPDATE" : ""}`,
+      WHERE jc.arn = ?`,
     [arnFromParam(arn)],
   );
   return jc ?? null;

@@ -358,8 +358,15 @@ export async function cached(key, tables, load, opts = {}) {
   return result;
 }
 
+// SQL whose tables the simple FROM/JOIN scan could miss (comma joins,
+// STRAIGHT_JOIN): never cached, so it can't be served stale.
+const UNSURE_TABLES = /\bFROM\s+`?\w+`?(?:\s+(?:AS\s+)?\w+)?\s*,|STRAIGHT_JOIN/i;
+export const cacheableSql = (sql) => !UNSURE_TABLES.test(sql);
+
 /** cached() for one SQL statement; dependencies are taken from the SQL. */
+
 export function cachedSql(sql, params, load, opts = {}) {
+  if (!cacheableSql(sql)) return load();
   return cached(qkey(opts.ns ?? "q", sql, params), readTables(sql), load, opts);
 }
 

@@ -36,7 +36,40 @@ Files under `public/` (CSS, JS) update as soon as you pull; server code only aft
 
 ## Database
 
-MySQL 8 or MariaDB 10.6+. Create an empty database with collation `utf8mb4_unicode_ci` and a user with all privileges on it. The app creates its tables on first start. Times are stored in UTC and shown in India time.
+MariaDB 10.6+ (the live site runs MariaDB 10.11). MySQL 8 can't run the schema as it is: `arn_counters.last_value` is a reserved word there. Create an empty database with collation `utf8mb4_unicode_ci` and a user with all privileges on it. The app creates its tables on first start. Times are stored in UTC and shown in India time.
+
+Each connection is set up with UTC, strict mode (a value that doesn't fit is an error, never silently cut off), a 15 s row-lock wait and a 60 s limit per statement. A deadlock or lock timeout re-runs the whole transaction (up to 3 tries); if the database is still busy the user sees "The system is busy right now. Please try again in a moment."
+
+### Schema updates (migrations)
+
+The app brings the schema up to date when it starts (`initDb` in `src/db.js`):
+
+- Only one process at a time does this (a MySQL named lock).
+- Finished one-off steps are recorded in `schema_migrations`.
+- Every step can safely run again, so a start that failed half-way just carries on next time.
+- A new rule that existing rows break (for example a duplicate technician mobile number) is skipped with a warning in the log, and tried again on the next start.
+
+**A development PC connected to the live database must not change the live schema.** Set this in its `.env`:
+
+```bash
+RUN_MIGRATIONS=false
+```
+
+Then a local start only warns when the database is behind the code. To update the schema on purpose, take a backup first, then:
+
+```bash
+npm run migrate -- --check   # are updates waiting?
+npm run migrate              # apply them
+```
+
+The live server has no `RUN_MIGRATIONS` set, so it applies updates itself on the first start after a deploy.
+
+Best of all, give development its own database: a local MariaDB, or a second cPanel database restored from a backup.
+
+### Clean-up and archives
+
+- Sign-in sessions that ended more than 30 days ago, and vacation codes and sessions over a day old, are deleted daily, together with login history older than `LOGIN_HISTORY_DAYS`.
+- The yearly preventive service reset moves every record into `preventive_services_archive` (with its `reset_id`) instead of deleting it. The CSV it downloads includes every stored column.
 
 On cPanel:
 
@@ -161,7 +194,9 @@ REDIS_URL=redis://default:<password>@<host>:<port>
   all portal processes, which drop their copies. A copy is only used while the
   versions it was read under are current. If you change data outside the portal
   (phpMyAdmin), run `node scripts/cache.js flush`; copies also expire after
-  10 minutes anyway.
+  10 minutes anyway (15 minutes for sign-in sessions). This matters most for
+  accounts: **deactivate or sign out people in the portal, not in phpMyAdmin**.
+  Otherwise their session keeps working until the flush or the expiry.
 - **Encrypted.** Values are encrypted (AES-256-GCM) and key names are hashed
   before they are sent, so the Redis provider never sees names, emails, IPs or
   session data. (The free Redis Cloud database does not offer TLS; with a TLS
