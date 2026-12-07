@@ -162,17 +162,32 @@ Technician accounts made before this (without a mobile number) still work but
 get no alerts until an admin adds their mobile number. A technician who shares
 their number after their account exists is linked automatically.
 
-On the live site the bot uses a **webhook**: Telegram sends every message to
-`https://<site>/telegram/webhook`, which wakes the app even when cPanel has
-stopped it for being idle. The webhook is registered automatically on the
-first visit to the site's public address (only the `APP_URL` host, when set).
-To register a fixed address at start-up instead, set `TELEGRAM_WEBHOOK_URL`.
+The portal reads the bot's messages from Telegram (getUpdates) while it runs.
+On cPanel the portal is stopped when idle, so **add a cron job** that answers
+the bot every minute even while the portal is asleep (cPanel > Cron Jobs,
+"Once Per Minute"):
 
-A local development server polls Telegram instead, but only while no webhook
-is registered; once the live site has registered its webhook, the local server
-leaves the bot to it (the shared database still sees every linked number).
-`TELEGRAM_MODE=polling` forces polling and removes the webhook; don't set it on
-the live site.
+```
+cd /home/fcroveif/home/fcroveif/jobcard && /home/fcroveif/nodevenv/home/fcroveif/jobcard/24/bin/node scripts/telegram-sync.js >> telegram-sync.log 2>&1
+```
+
+Without it, a technician who shares their number while the portal is asleep
+gets no reply until someone opens the portal (and after 24 hours Telegram
+drops the message). `telegram-sync.log` lists how many messages each run
+handled, and any errors.
+
+**If the hosting blocks Telegram** (on the server,
+`curl -m 15 https://api.telegram.org/` times out), the portal can neither send
+alerts nor read messages. Either ask the hosting provider to allow connections
+to `api.telegram.org` (Telegram uses `149.154.160.0/20` and `91.108.4.0/22`),
+or relay through a Cloudflare Worker: see `scripts/telegram-relay-worker.js`
+and set `TELEGRAM_API_BASE` in `.env`.
+
+A webhook (`TELEGRAM_MODE=webhook`, `TELEGRAM_WEBHOOK_URL=https://<site>/telegram/webhook`)
+is supported but off by default: the current hosting doesn't let Telegram's
+servers connect to the site ("Connection timed out" in getWebhookInfo), and
+while a webhook is set getUpdates can't be used. Without `TELEGRAM_MODE=webhook`
+the portal removes any webhook it finds at start-up.
 
 ## Photo checks and compression
 
