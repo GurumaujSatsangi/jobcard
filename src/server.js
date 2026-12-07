@@ -5,6 +5,7 @@ import fs from "node:fs";
 import cookieParser from "cookie-parser";
 import crypto from "node:crypto";
 import { initDb } from "./db.js";
+import { pruneLoginEvents } from "./login-history.js";
 import { startTelegram, handleTelegramWebhook, WEBHOOK_PATH } from "./telegram.js";
 import apiRouter, { UPLOAD_DIR } from "./routes/api.js";
 import technicianRouter from "./routes/technician.js";
@@ -18,9 +19,12 @@ const PORT = Number(process.env.PORT || 3000);
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-// Set TRUST_PROXY=1 when running behind nginx / a load balancer so req.ip and
-// rate limiting use the real client address.
-if (process.env.TRUST_PROXY) app.set("trust proxy", Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY);
+// req.ip (rate limiting, login history) must be the visitor's address. On
+// cPanel the app sits behind LiteSpeed on the same machine, so by default
+// X-Forwarded-For is trusted only when the request comes from this machine
+// ("loopback"); a visitor can't fake it. Behind a proxy on another machine
+// set TRUST_PROXY (e.g. 1 = one proxy hop).
+app.set("trust proxy", process.env.TRUST_PROXY ? Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY : "loopback");
 app.disable("x-powered-by");
 
 app.set("view engine", "ejs");
@@ -89,5 +93,7 @@ app.use((err, req, res, _next) => {
 });
 
 await initDb();
+pruneLoginEvents();
+setInterval(pruneLoginEvents, 24 * 3600 * 1000).unref();
 app.listen(PORT, () => console.log(`Job Card Portal running at http://localhost:${PORT}`));
 startTelegram();

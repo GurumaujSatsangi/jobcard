@@ -30,6 +30,13 @@
           <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#memoDialog">Open</button>
         </section>
       </div>
+      <div class="col-12 md:col-4">
+        <section class="panel panel-body action-card">
+          <h2><i class="bi bi-shield-lock" aria-hidden="true"></i> Login activity</h2>
+          <p>See where your account is signed in, your sign-in history with IP address and location, and sign out other devices.</p>
+          <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#loginActivityDialog">Open</button>
+        </section>
+      </div>
     </div>
   </div>
 </main>
@@ -98,4 +105,6 @@
 <!-- ============ Memo record book ============ -->
 <%- include("../partials/memo-dialog", { memoApi: "/store/api/memos", loginUrl: "/store/login" }) %>
 
-<%- include("../partials/footer", { scripts: ["/js/store.js", "/js/store-inventory.js", "/js/memos.js"] }) %>
+<%- include("../partials/login-activity-dialog", { activityApi: "/store/api/login-activity", loginUrl: "/store/login", canSeeAll: false }) %>
+
+<%- include("../partials/footer", { scripts: ["/js/store.js", "/js/store-inventory.js", "/js/memos.js", "/js/login-activity.js"] }) %>

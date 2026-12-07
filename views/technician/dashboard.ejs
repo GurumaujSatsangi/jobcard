@@ -28,6 +28,14 @@
       <button type="button" class="btn btn-outline theme-primary" data-bs-toggle="dialog" data-bs-target="#historyDialog">Check history</button>
     </section>
 
+    <section class="panel history-entry mb-6">
+      <div>
+        <h2 class="h6 mb-1"><i class="bi bi-shield-lock" aria-hidden="true"></i> Login activity</h2>
+        <p class="small text-muted-2 mb-0">Where you are signed in, and your sign-in history with IP address and location.</p>
+      </div>
+      <button type="button" class="btn btn-outline theme-primary" data-bs-toggle="dialog" data-bs-target="#loginActivityDialog">View</button>
+    </section>
+
     <div class="list-head">
       <h2>Open jobs</h2>
       <span class="count"><%= jobs.length %> assigned to you</span>
@@ -133,4 +141,6 @@
 <%# QR code reader (global jsQR), loaded as a classic script. %>
 <script src="/vendor/jsqr/jsQR.js" defer></script>
 
-<%- include("../partials/footer", { scripts: ["/js/technician.js"] }) %>
+<%- include("../partials/login-activity-dialog", { activityApi: "/technician/api/login-activity", loginUrl: "/technician/login", canSeeAll: false }) %>
+
+<%- include("../partials/footer", { scripts: ["/js/technician.js", "/js/login-activity.js"] }) %>

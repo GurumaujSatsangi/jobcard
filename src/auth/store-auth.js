@@ -41,3 +41,4 @@ export const requireStore = auth.requireAccount((req, res) => {
   if (req.method === "GET") return res.redirect("/store/login");
   return res.status(401).render("store/login", { title: "Store Login", error: "Your session has ended. Please sign in again.", email: "" });
 });
+export { auth as storeAuth };

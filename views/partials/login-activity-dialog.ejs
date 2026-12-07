@@ -1,0 +1,67 @@
+<%# Login activity: signed-in devices and login history. Used by the admin, technician and store dashboards; admins (canSeeAll) also see every user's activity. %>
+<dialog class="dialog dialog-xl dialog-scrollable admin-dialog" id="loginActivityDialog" aria-labelledby="loginActivityTitle" data-api="<%= activityApi %>" data-login="<%= loginUrl %>">
+  <div class="dialog-header">
+    <h2 class="dialog-title" id="loginActivityTitle">Login activity</h2>
+    <button type="button" class="btn-close" data-bs-dismiss="dialog" aria-label="Close"></button>
+  </div>
+  <div class="dialog-body">
+    <div class="la-summary" id="laSummary" role="status"></div>
+
+    <div class="vac-tabs mb-4" role="tablist" aria-label="Login activity">
+      <button type="button" class="vac-tab is-active" role="tab" aria-selected="true" data-la-tab="devices"><i class="bi bi-laptop" aria-hidden="true"></i> My signed-in devices</button>
+      <button type="button" class="vac-tab" role="tab" aria-selected="false" data-la-tab="mine"><i class="bi bi-clock-history" aria-hidden="true"></i> My login history</button>
+      <% if (locals.canSeeAll) { %>
+      <button type="button" class="vac-tab" role="tab" aria-selected="false" data-la-tab="all"><i class="bi bi-people" aria-hidden="true"></i> All users' history</button>
+      <button type="button" class="vac-tab" role="tab" aria-selected="false" data-la-tab="allDevices"><i class="bi bi-broadcast" aria-hidden="true"></i> All signed-in devices</button>
+      <% } %>
+    </div>
+
+    <div data-la-view="devices">
+      <p class="small text-muted-2">Devices where you are signed in now. If you don't recognise one, sign it out.</p>
+      <div id="laDevices"></div>
+    </div>
+
+    <div data-la-view="mine" hidden>
+      <form class="toolbar" data-la-filters="mine" role="search">
+        <select class="form-control" name="event" aria-label="Show">
+          <option value="">All activity</option>
+          <option value="LOGIN">Sign-ins</option>
+          <option value="failed">Failed or blocked attempts</option>
+          <option value="new">New locations</option>
+          <option value="LOGOUT">Sign-outs</option>
+        </select>
+      </form>
+      <div id="laMine"></div>
+    </div>
+
+    <% if (locals.canSeeAll) { %>
+    <div data-la-view="all" hidden>
+      <form class="toolbar" data-la-filters="all" role="search">
+        <input type="search" class="form-control" name="q" placeholder="Search name, email, IP, city or device" aria-label="Search login history">
+        <select class="form-control" name="role" aria-label="User type">
+          <option value="">All users</option>
+          <option value="admin">Admins</option>
+          <option value="technician">Technicians</option>
+          <option value="store">Store</option>
+        </select>
+        <select class="form-control" name="event" aria-label="Show">
+          <option value="">All activity</option>
+          <option value="LOGIN">Sign-ins</option>
+          <option value="failed">Failed or blocked attempts</option>
+          <option value="new">New locations</option>
+          <option value="LOGOUT">Sign-outs</option>
+          <option value="REVOKED">Signed out remotely</option>
+        </select>
+      </form>
+      <div id="laAll"></div>
+    </div>
+
+    <div data-la-view="allDevices" hidden>
+      <p class="small text-muted-2">Everyone signed in right now, most recently active first.</p>
+      <div id="laAllDevices"></div>
+    </div>
+    <% } %>
+
+    <p class="small text-muted-2 mt-4 mb-0">Times are India time. Locations are approximate (looked up from the IP address) and can show the internet provider's city rather than the user's.</p>
+  </div>
+</dialog>

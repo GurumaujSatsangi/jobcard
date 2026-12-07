@@ -4,6 +4,7 @@
 // time_zone to UTC and mysql2 reads/writes JS Dates as UTC (timezone: "Z").
 // The app formats them for India time when displaying.
 import mysql from "mysql2/promise";
+import { bumpTables, cachedSql, closeRedis, writtenTables } from "./cache.js";
 
 export const pool = mysql.createPool({
   host: process.env.DB_HOST === "mysql" ? "localhost" : process.env.DB_HOST || "localhost",
@@ -24,6 +25,13 @@ pool.on("connection", (conn) => {
   conn.query("SET time_zone = '+00:00'");
 });
 
+// Scripts end with pool.end(): close the Redis connection too, so they exit.
+const endPool = pool.end.bind(pool);
+pool.end = async () => {
+  await closeRedis();
+  return endPool();
+};
+
 // Runs one statement. Returns { rows, rowCount, insertId } like before, so
 // callers don't need to know about mysql2's [result, fields] tuple.
 async function run(conn, sql, params = []) {
@@ -32,16 +40,39 @@ async function run(conn, sql, params = []) {
   return { rows: [], rowCount: result.affectedRows, insertId: result.insertId };
 }
 
-export const query = (sql, params) => run(pool, sql, params);
+// Outside a transaction every statement commits at once, so a change bumps
+// the versions of its tables right away (see cache.js).
+export async function query(sql, params) {
+  const out = await run(pool, sql, params);
+  const changed = writtenTables(sql, out.rowCount);
+  if (changed) await bumpTables(changed);
+  return out;
+}
+
+/**
+ * Like query(), for SELECTs whose result may come from the Redis cache. The
+ * cached copy is only used while none of the tables in the SQL has changed.
+ * Never use it for SQL that depends on the clock (NOW(), UTC_TIMESTAMP()...).
+ */
+export const cachedQuery = (sql, params = []) => cachedSql(sql, params, () => run(pool, sql, params));
 
 // Runs fn inside a transaction on one connection. fn gets { query }.
-// Commits if fn resolves, rolls back if it throws.
+// Commits if fn resolves, rolls back if it throws. Changed tables are marked
+// in the cache only after the commit.
 export async function withTransaction(fn) {
   const conn = await pool.getConnection();
+  const changed = new Set();
   try {
     await conn.beginTransaction();
-    const result = await fn({ query: (sql, params) => run(conn, sql, params) });
+    const result = await fn({
+      query: async (sql, params) => {
+        const out = await run(conn, sql, params);
+        for (const t of writtenTables(sql, out.rowCount) ?? []) changed.add(t);
+        return out;
+      },
+    });
     await conn.commit();
+    if (changed.size) await bumpTables([...changed]);
     return result;
   } catch (err) {
     await conn.rollback().catch(() => {});
@@ -419,6 +450,35 @@ const SCHEMA = [
      first_name        VARCHAR(255),
      username          VARCHAR(64),
      updated_at        DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+   ) ${TABLE_OPTS}`,
+
+  // Login monitoring (see login-history.js): sign-ins, failed attempts,
+  // lockouts and sign-outs of admins, technicians and store users, with IP,
+  // device and approximate location. new_location is NULL until the location
+  // lookup has run.
+  `CREATE TABLE IF NOT EXISTS login_events (
+     id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     role          VARCHAR(16)  NOT NULL,
+     account_id    INT UNSIGNED,
+     account_name  VARCHAR(255),
+     identifier    VARCHAR(255),
+     event         VARCHAR(16)  NOT NULL,
+     detail        VARCHAR(255),
+     session_id    CHAR(36),
+     ip            VARCHAR(45)  NOT NULL,
+     user_agent    VARCHAR(300),
+     device        VARCHAR(120),
+     city          VARCHAR(100),
+     region        VARCHAR(100),
+     country       VARCHAR(100),
+     isp           VARCHAR(150),
+     latitude      DECIMAL(9,6),
+     longitude     DECIMAL(9,6),
+     new_location  TINYINT(1),
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     KEY login_events_account_idx (role, account_id, id),
+     KEY login_events_created_idx (created_at),
+     KEY login_events_ip_idx (ip)
    ) ${TABLE_OPTS}`,
 
   // Small app-wide settings (e.g. the current memo year).

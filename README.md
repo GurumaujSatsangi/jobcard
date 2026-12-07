@@ -139,6 +139,68 @@ ARNs look like `JC2026000001`. Only one open job card is allowed per AC.
 
 Bootstrap 6 is still alpha and differs from v5: modals are native `<dialog class="dialog">` opened with `data-bs-toggle="dialog"`; radios use `class="radio"`; buttons are `btn btn-solid theme-primary`; responsive classes use `md:col-6`; the JS bundle is an ES module (`<script type="module">`).
 
+## Redis cache and login sessions
+
+Redis keeps copies of what the portal reads most (AC details, job card lists
+and status, preventive services, technicians, inventory, memos) and of the
+login sessions, so pages load without waiting for MySQL and the database gets
+far fewer queries. MySQL stays the master copy: if Redis is unreachable the
+portal simply reads MySQL (nothing breaks, it is just slower).
+
+```
+REDIS_URL=redis://default:<password>@<host>:<port>
+```
+
+- **Two levels.** Each portal process keeps the copies it uses in memory
+  (answers in well under a millisecond); Redis holds the shared copy, so a
+  portal that cPanel has just restarted is already warm.
+- **No stale data.** Every table has a version number in Redis. Every insert,
+  update or delete made through `src/db.js` (the portal, the vacation link, the
+  Telegram cron job, the import scripts) raises the version of the tables it
+  changed as soon as it is saved, before the page answers, and announces it to
+  all portal processes, which drop their copies. A copy is only used while the
+  versions it was read under are current. If you change data outside the portal
+  (phpMyAdmin), run `node scripts/cache.js flush`; copies also expire after
+  10 minutes anyway.
+- **Encrypted.** Values are encrypted (AES-256-GCM) and key names are hashed
+  before they are sent, so the Redis provider never sees names, emails, IPs or
+  session data. (The free Redis Cloud database does not offer TLS; with a TLS
+  database use `rediss://`.)
+- **Sessions.** Every signed-in request checks its session from the cache
+  instead of MySQL. Signing out, signing a device out remotely, or deactivating
+  an account takes effect immediately. MySQL keeps the durable record, so a
+  Redis restart signs nobody out.
+- **Check it:** `node scripts/cache.js status` (reachability, keys, memory).
+- **Measure it:** `node scripts/benchmark.js` writes
+  `exports/cache-latency-report.pdf`: the time each service takes straight
+  from MySQL and through the cache. Run it on the server for production
+  numbers. It only reads data and uses its own Redis keys.
+
+The hosting must allow outgoing connections to the Redis host and port. Test
+from the cPanel terminal: `node scripts/cache.js status`.
+
+## Login activity (login history)
+
+Every sign-in, wrong password / passcode, lockout (too many attempts),
+sign-out, remote sign-out and stolen-token detection of admins, technicians
+and store users is recorded in `login_events` with the time, IP address,
+browser and device, and the approximate location (city, region, country,
+internet provider) looked up from the IP. A sign-in from a city the account
+has never used before is marked **New location**. Passcodes and passwords are
+never recorded.
+
+- **Admin:** dashboard card **Login activity**: own devices and history, plus
+  **All users' history** (search and filters) and **All signed-in devices**,
+  with **Sign out** for any device.
+- **Technician** and **store:** **Login activity** on their dashboards: their
+  signed-in devices (sign out other devices) and their own history.
+- Locations come from ipwho.is (fallback ipapi.co) after the response is sent,
+  so sign-in is never slower; set `GEOIP_LOOKUP=false` to turn lookups off.
+- History older than `LOGIN_HISTORY_DAYS` (default 365) is deleted daily.
+- The visitor's IP is read from LiteSpeed's `X-Forwarded-For` header only when
+  the request comes from the same machine (`trust proxy` = loopback); set
+  `TRUST_PROXY` if the portal runs behind a proxy on another machine.
+
 ## Telegram job alerts for technicians
 
 When a job card (ARN) or preventive service is assigned, the technician gets a

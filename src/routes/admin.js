@@ -4,7 +4,7 @@ import express, { Router } from "express";
 import rateLimit from "express-rate-limit";
 import path from "node:path";
 import fs from "node:fs";
-import { query, withTransaction, nextArnNumber, nextPreventiveRef } from "../db.js";
+import { query, cachedQuery, withTransaction, nextArnNumber, nextPreventiveRef } from "../db.js";
 import {
   SECTIONS, STATUS, PS_STATUS, STORE_UNITS, REJECTION_REASONS, PREVENTIVE_TYPES, sectionLabel, itemTypeLabel, normalizeCrewSerial, arnFromParam, arnPath,
 } from "../constants.js";
@@ -14,7 +14,10 @@ import { keytagPdf, keytagSheetPdf } from "../keytag.js";
 import { jobCardPdf } from "../jobcard-pdf.js";
 import { preventivePdf } from "../preventive-pdf.js";
 import { serviceHistoryPdf } from "../service-history-pdf.js";
-import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin } from "../auth/admin-auth.js";
+import { verifyAdmin, startSession, endSession, getAdmin, requireAdmin, adminAuth } from "../auth/admin-auth.js";
+import { technicianAuth } from "../auth/technician-auth.js";
+import { storeAuth } from "../auth/store-auth.js";
+import { loginActivityRouter } from "./login-activity.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 import { inventoryRouter } from "./store.js";
 import { UPLOAD_DIR } from "./api.js";
@@ -64,8 +67,10 @@ const loginLimiter = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (_req, res) =>
-    res.status(429).render("admin/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" }),
+  handler: (req, res) => {
+    adminAuth.record(req, "LOCKED", null, { identifier: text(req.body?.email, 255) });
+    res.status(429).render("admin/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" });
+  },
 });
 
 router.get("/login", asyncRoute(async (req, res) => {
@@ -77,6 +82,9 @@ router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
   const email = text(req.body.email, 255);
   const admin = await verifyAdmin(email, String(req.body.password ?? ""));
   if (!admin) {
+    // Link the attempt to the account when the email exists, so its owner sees it.
+    const { rows: [known] } = await query("SELECT id, name FROM admin_accounts WHERE email = ?", [email.toLowerCase()]);
+    await adminAuth.record(req, "FAILED", known ?? null, { identifier: email });
     return res.status(401).render("admin/login", { title, error: "Wrong email or password.", email });
   }
   await startSession(res, admin, req);
@@ -90,6 +98,7 @@ router.post("/logout", asyncRoute(async (req, res) => {
 
 // Everything below needs a signed-in admin.
 router.use(requireAdmin);
+router.use("/api/login-activity", loginActivityRouter(adminAuth, { all: { admin: adminAuth, technician: technicianAuth, store: storeAuth } }));
 
 router.get("/", asyncRoute(async (req, res) => {
   res.render("admin/dashboard", {
@@ -213,7 +222,7 @@ async function optionalTelegram(mobile) {
 
 // The five sections with how many technicians each has.
 router.get("/api/sections", asyncRoute(async (_req, res) => {
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     `SELECT section, SUM(active = 1) AS active, SUM(active = 1 AND role = 'CHILD') AS children
        FROM technician_accounts GROUP BY section`,
   );
@@ -226,7 +235,7 @@ router.get("/api/sections", asyncRoute(async (_req, res) => {
 
 router.get("/api/sections/:section/technicians", asyncRoute(async (req, res) => {
   if (!SECTIONS.some((s) => s.value === req.params.section)) throw httpError(404, "Unknown section.");
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     "SELECT * FROM technician_accounts WHERE section = ? ORDER BY active DESC, name",
     [req.params.section],
   );
@@ -505,8 +514,8 @@ router.get("/api/job-cards", asyncRoute(async (req, res) => {
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const page = pageOf(req);
 
-  const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM job_cards jc ${whereSql}`, args);
-  const { rows } = await query(
+  const { rows: [{ n }] } = await cachedQuery(`SELECT COUNT(*) AS n FROM job_cards jc ${whereSql}`, args);
+  const { rows } = await cachedQuery(
     `SELECT jc.arn, jc.created_at, jc.first_name, jc.last_name, jc.department, jc.section,
             jc.crew_serial_number, jc.status, jc.technician_id, jc.assigned_at, ${techNamesSql()} AS technician
        FROM job_cards jc
@@ -547,13 +556,13 @@ router.get("/api/job-cards/:arn/jobcard.pdf", asyncRoute(async (req, res) => {
 }));
 
 router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     "SELECT jc.* FROM job_cards jc WHERE jc.arn = ?",
     [arnFromParam(req.params.arn)],
   );
   const jc = rows[0];
   if (!jc) throw httpError(404, "Job card not found.");
-  const { rows: files } = await query(
+  const { rows: files } = await cachedQuery(
     "SELECT id, original_name, mime_type, size_bytes, kind, uploaded_at FROM job_card_attachments WHERE job_card_id = ? ORDER BY id",
     [jc.id],
   );
@@ -738,7 +747,7 @@ router.get("/api/ac-units/:sr/keytag.pdf", asyncRoute(async (req, res) => {
 
 // Service history PDF: AC details plus every job card for it. Not stored.
 router.get("/api/ac-units/:sr/history.pdf", asyncRoute(async (req, res) => {
-  const { rows: [ac] } = await query("SELECT * FROM ac_units WHERE sr_no = ?", [Number(req.params.sr) || 0]);
+  const { rows: [ac] } = await cachedQuery("SELECT * FROM ac_units WHERE sr_no = ?", [Number(req.params.sr) || 0]);
   if (!ac) throw httpError(404, "AC not found.");
   const { rows: jobs } = await query(
     `SELECT arn, created_at, closed_at, status, description, materials_issued
@@ -752,7 +761,7 @@ router.get("/api/ac-units/:sr/history.pdf", asyncRoute(async (req, res) => {
 
 // The number the next new AC will get (shown in the Add AC form).
 router.get("/api/ac-units/next", asyncRoute(async (_req, res) => {
-  const { rows } = await query("SELECT COALESCE(MAX(sr_no), 0) + 1 AS n FROM ac_units");
+  const { rows } = await cachedQuery("SELECT COALESCE(MAX(sr_no), 0) + 1 AS n FROM ac_units");
   res.json({ srNo: Number(rows[0].n), crewSerialNumber: crewFor(Number(rows[0].n)) });
 }));
 
@@ -771,7 +780,7 @@ function acSearch(q, t = "") {
 // SR numbers of every AC matching the search ("Select all matching" for keytags).
 router.get("/api/ac-units/ids", asyncRoute(async (req, res) => {
   const { sql, args } = acSearch(text(req.query.q));
-  const { rows } = await query(`SELECT sr_no FROM ac_units WHERE 1=1 ${sql} ORDER BY sr_no LIMIT 5000`, args);
+  const { rows } = await cachedQuery(`SELECT sr_no FROM ac_units WHERE 1=1 ${sql} ORDER BY sr_no LIMIT 5000`, args);
   res.json(rows.map((r) => r.sr_no));
 }));
 
@@ -790,8 +799,8 @@ router.post("/api/ac-units/keytags.pdf", asyncRoute(async (req, res) => {
 router.get("/api/ac-units", asyncRoute(async (req, res) => {
   const { sql, args } = acSearch(text(req.query.q));
   const page = pageOf(req);
-  const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM ac_units WHERE 1=1 ${sql}`, args);
-  const { rows } = await query(
+  const { rows: [{ n }] } = await cachedQuery(`SELECT COUNT(*) AS n FROM ac_units WHERE 1=1 ${sql}`, args);
+  const { rows } = await cachedQuery(
     `SELECT sr_no, crew_serial_number, brand, ac_type, capacity_tr, room_number, in_charge, school, amc
        FROM ac_units WHERE 1=1 ${sql}
       ORDER BY sr_no LIMIT ? OFFSET ?`,
@@ -801,7 +810,7 @@ router.get("/api/ac-units", asyncRoute(async (req, res) => {
 }));
 
 router.get("/api/ac-units/:sr", asyncRoute(async (req, res) => {
-  const { rows: [ac] } = await query("SELECT * FROM ac_units WHERE sr_no = ?", [Number(req.params.sr) || 0]);
+  const { rows: [ac] } = await cachedQuery("SELECT * FROM ac_units WHERE sr_no = ?", [Number(req.params.sr) || 0]);
   if (!ac) throw httpError(404, "AC not found.");
   res.json(ac);
 }));
@@ -899,8 +908,8 @@ router.get("/api/preventive/acs", asyncRoute(async (req, res) => {
   const psSql = f.ps ? `AND ${acPsCondition(f.ps, f.status)}`
     : f.status ? `AND (${[1, 2, 3, 4].map((t) => acPsCondition(t, f.status)).join(" OR ")})` : "";
   const amcSql = `WHERE a.amc = 'Yes' ${sql} ${psSql}`;
-  const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM ac_units a ${amcSql}`, args);
-  const { rows } = await query(
+  const { rows: [{ n }] } = await cachedQuery(`SELECT COUNT(*) AS n FROM ac_units a ${amcSql}`, args);
+  const { rows } = await cachedQuery(
     `SELECT a.sr_no, a.crew_serial_number, a.brand, a.capacity_tr, a.room_number, a.in_charge, a.school,
             a.amc_end_date, GROUP_CONCAT(DISTINCT ps.service_type ORDER BY ps.service_type) AS done,
             GROUP_CONCAT(DISTINCT IF(ps.status = '${PS_STATUS.CLOSED}', ps.service_type, NULL) ORDER BY ps.service_type) AS completed
@@ -1005,8 +1014,8 @@ router.get("/api/preventive/services", asyncRoute(async (req, res) => {
   if (f.status === "done") conds.push(`ps.status = '${PS_STATUS.CLOSED}'`);
   const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
   const page = pageOf(req);
-  const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM preventive_services ps ${where}`, args);
-  const { rows } = await query(
+  const { rows: [{ n }] } = await cachedQuery(`SELECT COUNT(*) AS n FROM preventive_services ps ${where}`, args);
+  const { rows } = await cachedQuery(
     `SELECT ps.*, a.room_number, a.school
        FROM preventive_services ps JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
        ${where}

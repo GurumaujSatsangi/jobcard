@@ -12,14 +12,15 @@ import multer from "multer";
 import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { query, withTransaction, nextItemCode } from "../db.js";
+import { query, cachedQuery, withTransaction, nextItemCode } from "../db.js";
 import { techNamesSql } from "../assignments.js";
 import { STATUS, STORE_UNITS, sectionLabel, arnFromParam } from "../constants.js";
 import { itemIssuesPdf } from "../item-issues-pdf.js";
 import { itemBarcodePng, keytagSheetPdf } from "../item-keytag.js";
 import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import { listMemos, createMemo } from "../memos.js";
-import { verifyStore, startSession, endSession, getStoreUser, requireStore } from "../auth/store-auth.js";
+import { verifyStore, startSession, endSession, getStoreUser, requireStore, storeAuth } from "../auth/store-auth.js";
+import { loginActivityRouter } from "./login-activity.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 
 const router = Router();
@@ -51,8 +52,10 @@ const loginLimiter = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (_req, res) =>
-    res.status(429).render("store/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" }),
+  handler: (req, res) => {
+    storeAuth.record(req, "LOCKED", null, { identifier: typeof req.body?.email === "string" ? req.body.email.trim().slice(0, 255) : null });
+    res.status(429).render("store/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" });
+  },
 });
 
 // ---------- sign in / out ----------
@@ -65,7 +68,11 @@ router.get("/login", asyncRoute(async (req, res) => {
 router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
   const email = typeof req.body.email === "string" ? req.body.email.trim().slice(0, 255) : "";
   const account = await verifyStore(email, String(req.body.password ?? ""));
-  if (!account) return res.status(401).render("store/login", { title, error: "Wrong email or password.", email });
+  if (!account) {
+    const { rows: [known] } = await query("SELECT id, name FROM store_accounts WHERE email = ?", [email.toLowerCase()]);
+    await storeAuth.record(req, "FAILED", known ?? null, { identifier: email });
+    return res.status(401).render("store/login", { title, error: "Wrong email or password.", email });
+  }
   await startSession(res, account, req);
   res.redirect("/store");
 }));
@@ -76,6 +83,7 @@ router.post("/logout", asyncRoute(async (req, res) => {
 }));
 
 router.use(requireStore);
+router.use("/api/login-activity", loginActivityRouter(storeAuth));
 router.use("/api", inv);
 
 router.get("/", (_req, res) => res.render("store/dashboard", { title: "Store", hideNotice: true, STORE_UNITS }));
@@ -147,7 +155,7 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
 inv.get("/items", asyncRoute(async (req, res) => {
   const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     `SELECT id, item_code, item_name, make, unit, decimal_allowed, quantity FROM inventory_items
       WHERE active = 1 ${q ? "AND (item_code LIKE ? OR item_name LIKE ?)" : ""}
       ORDER BY item_code LIMIT 2000`,
@@ -236,7 +244,7 @@ inv.post("/keytags.pdf", asyncRoute(async (req, res) => {
 }));
 
 async function findItem(id) {
-  const { rows: [item] } = await query("SELECT * FROM inventory_items WHERE id = ?", [Number(id) || 0]);
+  const { rows: [item] } = await cachedQuery("SELECT * FROM inventory_items WHERE id = ?", [Number(id) || 0]);
   if (!item) throw httpError(404, "That item doesn't exist.");
   return item;
 }
@@ -244,7 +252,7 @@ async function findItem(id) {
 // One item with its purchase records (newest first).
 inv.get("/items/:id", asyncRoute(async (req, res) => {
   const item = await findItem(req.params.id);
-  const { rows } = await query("SELECT * FROM inventory_purchases WHERE item_id = ? ORDER BY created_at DESC, id DESC", [item.id]);
+  const { rows } = await cachedQuery("SELECT * FROM inventory_purchases WHERE item_id = ? ORDER BY created_at DESC, id DESC", [item.id]);
   res.json({
     ...itemJson(item),
     purchases: rows.map((p) => ({

@@ -47,7 +47,7 @@ export const getTechnician = auth.getAccount;
 export const clearAuthCookies = auth.clearCookies;
 
 export const requireTechnician = auth.requireAccount((req, res) => {
-  if (req.path.startsWith("/api/")) {
+  if (req.originalUrl.startsWith("/technician/api/")) {
     return res.status(401).json({ error: "Your session has ended. Please log in again." });
   }
   if (req.method === "GET") return res.redirect("/technician/login");
@@ -58,3 +58,4 @@ export const requireTechnician = auth.requireAccount((req, res) => {
 });
 
 export { sameOriginOnly };
+export { auth as technicianAuth };

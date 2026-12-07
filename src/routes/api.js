@@ -4,7 +4,7 @@ import rateLimit from "express-rate-limit";
 import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
-import { query, withTransaction, nextArnNumber } from "../db.js";
+import { query, cachedQuery, withTransaction, nextArnNumber } from "../db.js";
 import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
 import { notifySubmitted } from "../mailer.js";
 import { techniciansOfJob } from "../assignments.js";
@@ -75,7 +75,7 @@ router.get("/ac-search", nameSearchLimiter, async (req, res, next) => {
       return res.status(400).json({ error: "Type at least 3 letters of the name." });
     }
     const like = (w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    const { rows } = await query(
+    const { rows } = await cachedQuery(
       `SELECT crew_serial_number, in_charge, school, room_number, brand
          FROM ac_units
         WHERE ${words.map(() => "in_charge LIKE ?").join(" AND ")}
@@ -114,7 +114,7 @@ router.get("/job-cards-by-email", emailSearchLimiter, async (req, res, next) => 
     if (!isAllowedEmail(email)) {
       return res.status(400).json({ error: "Enter the email address used on the application." });
     }
-    const { rows } = await query(
+    const { rows } = await cachedQuery(
       `SELECT arn, first_name, last_name, section, created_at
          FROM job_cards WHERE email = ?
         ORDER BY created_at DESC LIMIT 50`,
@@ -137,11 +137,11 @@ router.get("/job-cards-by-email", emailSearchLimiter, async (req, res, next) => 
 router.get("/ac/:crew", async (req, res, next) => {
   try {
     const crew = normalizeCrewSerial(req.params.crew);
-    const { rows } = await query("SELECT * FROM ac_units WHERE crew_serial_number = ?", [crew]);
+    const { rows } = await cachedQuery("SELECT * FROM ac_units WHERE crew_serial_number = ?", [crew]);
     if (!rows[0]) {
       return res.status(404).json({ error: "No Air Conditioner found for this CREW Serial Number." });
     }
-    const active = await query(
+    const active = await cachedQuery(
       "SELECT arn FROM job_cards WHERE crew_serial_number = ? AND status NOT IN (?, ?) LIMIT 1",
       [rows[0].crew_serial_number, STATUS.CLOSED, STATUS.REJECTED],
     );
@@ -151,25 +151,18 @@ router.get("/ac/:crew", async (req, res, next) => {
   }
 });
 
-// Counts for the home page charts (all time). Cached for a minute so many
-// visitors don't each hit the database; the page refreshes every 10 minutes.
-let statsCache = null;
+// Counts for the home page charts (all time). Served from the Redis cache
+// until a job card or preventive service is added or removed.
 router.get("/stats", async (_req, res, next) => {
   try {
-    if (!statsCache || Date.now() - statsCache.at > 60_000) {
-      const { rows: bySection } = await query("SELECT section, COUNT(*) AS n FROM job_cards GROUP BY section");
-      const { rows: [ps] } = await query("SELECT COUNT(*) AS n FROM preventive_services");
-      const count = new Map(bySection.map((r) => [r.section, Number(r.n)]));
-      statsCache = {
-        at: Date.now(),
-        data: {
-          updatedAt: new Date().toISOString(),
-          ac: { jobCards: count.get("AC_REFRIGERATION") ?? 0, preventive: Number(ps.n) },
-          sections: SECTIONS.map((s) => ({ value: s.value, label: s.label, count: count.get(s.value) ?? 0 })),
-        },
-      };
-    }
-    res.set("Cache-Control", "no-store").json(statsCache.data);
+    const { rows: bySection } = await cachedQuery("SELECT section, COUNT(*) AS n FROM job_cards GROUP BY section");
+    const { rows: [ps] } = await cachedQuery("SELECT COUNT(*) AS n FROM preventive_services");
+    const count = new Map(bySection.map((r) => [r.section, Number(r.n)]));
+    res.set("Cache-Control", "no-store").json({
+      updatedAt: new Date().toISOString(),
+      ac: { jobCards: count.get("AC_REFRIGERATION") ?? 0, preventive: Number(ps.n) },
+      sections: SECTIONS.map((s) => ({ value: s.value, label: s.label, count: count.get(s.value) ?? 0 })),
+    });
   } catch (err) {
     next(err);
   }
@@ -179,7 +172,7 @@ router.get("/stats", async (_req, res, next) => {
 router.get("/job-cards/:arn", async (req, res, next) => {
   try {
     const arn = arnFromParam(req.params.arn);
-    const { rows } = await query(
+    const { rows } = await cachedQuery(
       "SELECT jc.* FROM job_cards jc WHERE jc.arn = ?",
       [arn],
     );

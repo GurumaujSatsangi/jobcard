@@ -41,3 +41,4 @@ export const requireAdmin = auth.requireAccount((req, res) => {
   if (req.method === "GET") return res.redirect("/admin/login");
   return res.status(401).render("admin/login", { title: "Admin Login", error: "Your session has ended. Please sign in again." });
 });
+export { auth as adminAuth };

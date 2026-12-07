@@ -10,9 +10,17 @@
 //   short grace window is treated as theft and revokes the session.
 // - Each role has its own cookies, JWT audience and session table, so a
 //   technician token can never be used as an admin token.
+// - Session checks are answered from Redis (encrypted copy of the session
+//   row, see cache.js) and only go to MySQL when the copy is missing or the
+//   session / account tables changed. MySQL keeps the durable record, so a
+//   Redis restart never signs anyone out.
+// - Sign-ins, sign-outs, remote sign-outs and stolen-token detections are
+//   recorded in the login history (login-history.js).
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import { query } from "../db.js";
+import { cached, redisKey } from "../cache.js";
+import { recordLoginEvent, clientIp, describeDevice } from "../login-history.js";
 
 const ACCESS_TTL_SEC = 15 * 60;
 const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -67,20 +75,33 @@ export function createSessionAuth(o) {
     });
 
   const cols = o.columns.map((c) => `a.${c}`).join(", ");
-  async function loadActiveSession(sid, accountId) {
-    const { rows } = await query(
-      `SELECT s.*, a.id AS account_id, ${cols}
+  const sessionSql = `SELECT s.*, a.id AS account_id, a.active AS account_active, ${cols}
          FROM ${o.sessionTable} s
          JOIN ${o.accountTable} a ON a.id = s.${o.accountKey}
-        WHERE s.id = ? AND s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP(3) AND a.active = 1
-          ${accountId ? "AND a.id = ?" : ""}`,
-      accountId ? [sid, accountId] : [sid],
+        WHERE s.id = ?`;
+  // The session row (from Redis when possible). Revocation, expiry and the
+  // account being active are checked here rather than in SQL, so the cached
+  // copy never depends on the clock. The copy is dropped as soon as any row
+  // of the session or account table changes (sign-out, rotation, deactivation).
+  async function loadActiveSession(sid, accountId) {
+    if (!SID_RE.test(sid ?? "")) return null;
+    const row = await cached(
+      redisKey("sess", o.role, sid),
+      [o.sessionTable, o.accountTable],
+      async () => (await query(sessionSql, [sid])).rows[0] ?? null,
+      { force: true, ttl: 15 * 60 },
     );
-    return rows[0] ?? null;
+    if (!row || row.revoked_at || !row.account_active || new Date(row.expires_at).getTime() <= Date.now()) return null;
+    if (accountId && Number(row.account_id) !== Number(accountId)) return null;
+    return row;
   }
 
+  // Login history entry for this role.
+  const record = (req, event, account, extra = {}) =>
+    recordLoginEvent({ role: o.role, event, req, account, ...extra });
+
   const toAccount = (row) => {
-    const acc = { id: row.account_id, sid: row.id };
+    const acc = { id: Number(row.account_id), sid: row.id };
     for (const c of o.columns) acc[c] = row[c];
     return acc;
   };
@@ -91,9 +112,11 @@ export function createSessionAuth(o) {
     await query(
       `INSERT INTO ${o.sessionTable} (id, ${o.accountKey}, refresh_hash, expires_at, user_agent, ip)
        VALUES (?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? SECOND, ?, ?)`,
-      [sid, account.id, sha256(secret), Math.round(REFRESH_TTL_MS / 1000), req.get("user-agent")?.slice(0, 300) ?? null, req.ip],
+      [sid, account.id, sha256(secret), Math.round(REFRESH_TTL_MS / 1000), req.get("user-agent")?.slice(0, 300) ?? null, clientIp(req)],
     );
     setCookies(res, signAccess(account.id, sid), `${sid}.${secret}`);
+    await record(req, "LOGIN", account, { sessionId: sid });
+    return sid;
   }
 
   function sessionIdFromCookies(req) {
@@ -108,8 +131,40 @@ export function createSessionAuth(o) {
 
   async function endSession(req, res) {
     const sid = sessionIdFromCookies(req);
-    if (sid) await query(`UPDATE ${o.sessionTable} SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ? AND revoked_at IS NULL`, [sid]);
+    if (sid) {
+      const { rows: [row] } = await query(sessionSql, [sid]);
+      const ended = await query(`UPDATE ${o.sessionTable} SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ? AND revoked_at IS NULL`, [sid]);
+      if (row && ended.rowCount) await record(req, "LOGOUT", { id: row.account_id, name: row.name }, { sessionId: sid });
+    }
     clearCookies(res);
+  }
+
+  // Signed-in devices of an account (active sessions), newest first.
+  async function listSessions(accountId, currentSid) {
+    const { rows } = await query(
+      `SELECT id, created_at, last_used_at, expires_at, user_agent, ip FROM ${o.sessionTable}
+        WHERE ${o.accountKey} = ? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(3)
+        ORDER BY last_used_at DESC LIMIT 50`,
+      [accountId],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      current: r.id === currentSid,
+      device: describeDevice(r.user_agent ?? ""),
+      ip: r.ip,
+      signedInAt: r.created_at,
+      lastActiveAt: r.last_used_at,
+      expiresAt: r.expires_at,
+    }));
+  }
+
+  // Sign out one session of an account remotely. by: who did it (for the history).
+  async function revokeSession(req, accountId, sid, by) {
+    const { rows: [row] } = await query(sessionSql, [sid]);
+    if (!row || Number(row.account_id) !== Number(accountId)) return false;
+    const ended = await query(`UPDATE ${o.sessionTable} SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ? AND revoked_at IS NULL`, [sid]);
+    if (ended.rowCount) await record(req, "REVOKED", { id: row.account_id, name: row.name }, { sessionId: sid, detail: by ? `By ${by}` : null });
+    return ended.rowCount > 0;
   }
 
   async function revokeAllFor(accountId) {
@@ -136,6 +191,9 @@ export function createSessionAuth(o) {
       if (!isRecentPrev) {
         // An old refresh token was replayed: assume it leaked and kill the session.
         await query(`UPDATE ${o.sessionTable} SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ?`, [sid]);
+        await record(req, "STOLEN", { id: session.account_id, name: session.name }, {
+          sessionId: sid, detail: "An old sign-in token was used again; the session was ended to be safe.",
+        });
         return null;
       }
       // A parallel request already rotated; just hand out a fresh access token.
@@ -194,7 +252,7 @@ export function createSessionAuth(o) {
     }
   };
 
-  return { startSession, endSession, getAccount, requireAccount, clearCookies, revokeAllFor };
+  return { startSession, endSession, getAccount, requireAccount, clearCookies, revokeAllFor, listSessions, revokeSession, record, role: o.role };
 }
 
 // Blocks cross-site form posts (CSRF) in addition to SameSite=Strict cookies.

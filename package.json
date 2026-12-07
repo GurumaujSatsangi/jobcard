@@ -34,6 +34,7 @@
     "nodemailer": "10.6.0",
     "pdfkit": "^0.21.0",
     "qrcode": "^1.5.4",
+    "redis": "6.4.0",
     "sharp": "0.35.5",
     "tesseract.js": "7.0.0"
   },

@@ -57,6 +57,13 @@
           <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#inventoryDialog">Open</button>
         </section>
       </div>
+      <div class="col-12 md:col-4">
+        <section class="panel panel-body action-card">
+          <h2><i class="bi bi-shield-lock" aria-hidden="true"></i> Login activity</h2>
+          <p>Your signed-in devices and sign-in history, and every admin, technician and store sign-in with IP address, location and device.</p>
+          <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#loginActivityDialog">Open</button>
+        </section>
+      </div>
     </div>
   </div>
 </main>
@@ -479,4 +486,6 @@
 
 <%- include("../partials/memo-dialog", { memoApi: "/admin/api/memos", loginUrl: "/admin/login", canReset: true }) %>
 
-<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js", "/js/store-inventory.js", "/js/admin-profile.js"] }) %>
+<%- include("../partials/login-activity-dialog", { activityApi: "/admin/api/login-activity", loginUrl: "/admin/login", canSeeAll: true }) %>
+
+<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js", "/js/store-inventory.js", "/js/admin-profile.js", "/js/login-activity.js"] }) %>

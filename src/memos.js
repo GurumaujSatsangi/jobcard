@@ -4,7 +4,7 @@
 // automatically. The memo year (e.g. 2026-27) is kept in app_settings; each
 // year has its own counter (arn_counters prefix MEMO, year = start year), so a
 // new year starts again from 0001. Only an admin can move to the next year.
-import { query, withTransaction, nextArnNumber } from "./db.js";
+import { query, cachedQuery, withTransaction, nextArnNumber } from "./db.js";
 
 const fmt = (d) => (d ? new Date(d).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : null);
 const yearLabel = (start) => `${start}-${String((start + 1) % 100).padStart(2, "0")}`;
@@ -37,7 +37,7 @@ const memoJson = (m) => ({
 });
 
 export async function listMemos() {
-  const { rows } = await query("SELECT * FROM store_memos ORDER BY memo_date DESC, id DESC");
+  const { rows } = await cachedQuery("SELECT * FROM store_memos ORDER BY memo_date DESC, id DESC");
   return { memos: rows.map(memoJson), status: await memoStatus() };
 }
 

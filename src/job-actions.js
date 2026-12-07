@@ -1,6 +1,6 @@
 // Assigning technicians to a job card and rejecting a job card. Used by the
 // admin panel and by the vacation mode link (/vacation/<token>).
-import { query, withTransaction } from "./db.js";
+import { query, cachedQuery, withTransaction } from "./db.js";
 import { STATUS, REJECTION_REASONS, sectionLabel } from "./constants.js";
 import { techniciansOfJob } from "./assignments.js";
 import { notifyAssigned, notifyRejected } from "./mailer.js";
@@ -12,7 +12,7 @@ const text = (v, max = 100) => (typeof v === "string" ? v.trim().slice(0, max) :
 // Active technicians of a section for the assign pickers (parents first, each
 // followed by its children).
 export async function techniciansFor(section) {
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     "SELECT id, name, phone, mobile, role, parent_id FROM technician_accounts WHERE section = ? AND active = 1 ORDER BY name",
     [section],
   );

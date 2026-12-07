@@ -1,7 +1,7 @@
 // Technicians assigned to job cards (several per job card; see job_card_technicians).
 // job_cards.technician_id / technician_name keep the lead technician and a
 // snapshot of all names, for old rows and simple lists.
-import { query } from "./db.js";
+import { cachedQuery } from "./db.js";
 
 // SQL expression: "Name A, Name B" for the job card aliased as `alias`.
 export const techNamesSql = (alias = "jc") =>
@@ -16,7 +16,8 @@ export const visibleToTechSql = (alias = "jc") =>
             WHERE jv.job_card_id = ${alias}.id AND (tv.id = ? OR tv.parent_id = ?))`;
 
 // The technicians of one job card, in assignment order.
-export async function techniciansOfJob(jobCardId, q = query) {
+// Outside a transaction the result may come from the Redis cache.
+export async function techniciansOfJob(jobCardId, q = cachedQuery) {
   const { rows } = await q(
     `SELECT t.id, t.name, t.mobile, t.phone, t.role, t.parent_id, t.telegram_user_id
        FROM job_card_technicians jt JOIN technician_accounts t ON t.id = jt.technician_id

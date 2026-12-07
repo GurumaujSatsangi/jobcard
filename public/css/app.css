@@ -651,3 +651,10 @@
 .vac-table td { vertical-align: top; font-size: 14px; }
 .vac-desc { min-width: 16rem; white-space: pre-line; }
 .vac-list td { vertical-align: top; }
+
+/* Login activity dialog */
+.la-summary { display: flex; gap: .6rem; align-items: flex-start; padding: .75rem 1rem; margin-bottom: 1rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface-alt); font-size: 14px; }
+.la-summary .bi { color: var(--accent); margin-top: .1rem; }
+.la-summary:empty { display: none; }
+.la-table td { font-size: 14px; }
+.la-table tr.la-bad td:first-child { box-shadow: inset 3px 0 0 light-dark(#d93025, #ff8a80); }

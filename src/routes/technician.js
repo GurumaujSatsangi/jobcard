@@ -4,13 +4,15 @@ import rateLimit from "express-rate-limit";
 import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { query, withTransaction } from "../db.js";
+import { query, cachedQuery, withTransaction } from "../db.js";
 import { techNamesSql, visibleToTechSql } from "../assignments.js";
+import { loginActivityRouter } from "./login-activity.js";
 import { IMAGE_MIME, checkReceiptPhoto, compressImage } from "../image-pipeline.js";
 import { STATUS, PS_STATUS, sectionLabel, normalizeCrewSerial, arnFromParam, arnPath } from "../constants.js";
 import {
   PASSCODE_LENGTH,
   verifyPasscode,
+  technicianAuth,
   startSession,
   endSession,
   getTechnician,
@@ -52,11 +54,13 @@ const loginLimiter = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (_req, res) =>
+  handler: (req, res) => {
+    technicianAuth.record(req, "LOCKED", null);
     res.status(429).render("technician/login", {
       title,
       error: "Too many wrong attempts. Please wait 15 minutes and try again.",
-    }),
+    });
+  },
 });
 
 router.get("/login", async (req, res, next) => {
@@ -73,6 +77,8 @@ router.post("/login", loginLimiter, async (req, res, next) => {
     const passcode = String(req.body.passcode ?? "").trim();
     const tech = await verifyPasscode(passcode);
     if (!tech) {
+      // The passcode itself is never recorded.
+      await technicianAuth.record(req, "FAILED", null);
       return res.status(401).render("technician/login", {
         title,
         error: "Wrong passcode. Please check and try again.",
@@ -104,7 +110,7 @@ const fmt = (d) =>
 // Open jobs assigned to this technician or to one of their child technicians,
 // in their own section only.
 async function openJobsFor(tech) {
-  const { rows } = await query(
+  const { rows } = await cachedQuery(
     `SELECT jc.arn, jc.first_name, jc.last_name, jc.contact_number, jc.department, jc.crew_serial_number,
             jc.description, jc.assigned_at, ${techNamesSql("jc")} AS team
        FROM job_cards jc
@@ -127,7 +133,7 @@ async function openJobsFor(tech) {
   }));
 
   // Preventive services (AC section only), shown with a "Preventive Service" badge.
-  const { rows: ps } = await query(
+  const { rows: ps } = await cachedQuery(
     `SELECT ps.ref, ps.service_type, ps.assigned_at, ps.requester_name, ps.requester_contact,
             ps.crew_serial_number, a.room_number, a.school, a.in_charge, ps.technician_name
        FROM preventive_services ps JOIN ac_units a ON a.crew_serial_number = ps.crew_serial_number
@@ -154,6 +160,9 @@ async function openJobsFor(tech) {
 
 // Service history of an AC: every job card raised for a CREW serial number,
 // newest first. Typed in ("IACS/CREW/AC/00042", "42") or scanned from the keytag.
+// Signed-in devices and login history.
+router.use("/api/login-activity", requireTechnician, loginActivityRouter(technicianAuth));
+
 router.get("/api/service-history", requireTechnician, async (req, res, next) => {
   try {
     const crew = normalizeCrewSerial(typeof req.query.crew === "string" ? req.query.crew.slice(0, 40) : "");
