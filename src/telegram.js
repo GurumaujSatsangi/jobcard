@@ -7,10 +7,22 @@
 // technician account with that mobile). An admin can only add a technician
 // whose number has been shared this way, so every technician can be alerted.
 //
-// Updates are read with long polling (getUpdates) while the server runs, and
-// once more right before each check, so no public webhook URL is needed.
+// How the bot receives messages:
+// - Live site (webhook): Telegram POSTs every message to
+//   https://<site>/telegram/webhook. The webhook is registered automatically
+//   on the first request the site gets from its public address. This is what
+//   makes the bot reliable on cPanel, where the Node app is only started when
+//   a request comes in and is stopped again when idle: a webhook call wakes
+//   the app, while long polling only runs while the app happens to be awake.
+// - Local development (no webhook registered): long polling (getUpdates).
+//   When the live site's webhook is registered, the local server does not
+//   poll (Telegram doesn't allow both); the live site answers the bot instead.
 //
 // .env: TELEGRAM_BOT_TOKEN (from @BotFather).
+//       TELEGRAM_WEBHOOK_URL (optional): full webhook address to register at
+//       start-up instead of working it out from the first request.
+//       TELEGRAM_MODE=polling (optional): never use a webhook.
+import crypto from "node:crypto";
 import { query } from "./db.js";
 
 const token = () => process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -104,6 +116,72 @@ async function handleUpdate(u) {
   }).catch(() => {});
 }
 
+// ---------- webhook (live site) ----------
+
+export const WEBHOOK_PATH = "/telegram/webhook";
+// Telegram sends this in the X-Telegram-Bot-Api-Secret-Token header, so only
+// Telegram can post updates to the webhook.
+const webhookSecret = () => crypto.createHmac("sha256", token()).update("iacs-jobcard-webhook").digest("hex");
+
+let mode = "off"; // "polling" | "webhook" | "off"
+let webhookUrl = null; // registered by this process
+let registering = null;
+
+async function registerWebhook(url) {
+  if (webhookUrl === url) return;
+  registering ??= (async () => {
+    try {
+      await tg("setWebhook", {
+        url,
+        secret_token: webhookSecret(),
+        allowed_updates: ["message"],
+        max_connections: 10,
+      });
+      webhookUrl = url;
+      mode = "webhook";
+      console.log(`Telegram: webhook registered at ${url}`);
+    } finally {
+      registering = null;
+    }
+  })();
+  return registering;
+}
+
+const isLocalHost = (host) => !host || /^(localhost|127\.|\[::1\]|0\.0\.0\.0|10\.|192\.168\.)/i.test(host) || /:\d+$/.test(host);
+
+// Middleware: on a request to the public site, make sure the webhook points here.
+export function telegramWebhookSetup(req, _res, next) {
+  if (telegramConfigured() && !webhookUrl && process.env.TELEGRAM_MODE !== "polling") {
+    const host = req.get("host");
+    // Only the site's own address (APP_URL, when set) and only real domain names.
+    let appHost = null;
+    try { appHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : null; } catch { /* bad APP_URL */ }
+    if (!isLocalHost(host) && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(host) && (!appHost || appHost === host)) {
+      registerWebhook(`https://${host}${WEBHOOK_PATH}`).catch((err) => console.error("Telegram setWebhook failed:", err.message));
+    }
+  }
+  next();
+}
+
+// POST /telegram/webhook: one update from Telegram.
+export async function handleTelegramWebhook(req, res) {
+  if (!telegramConfigured()) return res.sendStatus(404);
+  const given = String(req.get("x-telegram-bot-api-secret-token") ?? "");
+  const expected = webhookSecret();
+  if (given.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+    return res.sendStatus(403);
+  }
+  try {
+    if (req.body && typeof req.body === "object") await handleUpdate(req.body);
+  } catch (err) {
+    console.error("Telegram update failed:", err.message);
+  }
+  // Always 200, or Telegram would keep sending the same update again.
+  res.sendStatus(200);
+}
+
+// ---------- long polling (local development) ----------
+
 let offset = 0;
 let syncing = null;
 
@@ -123,27 +201,52 @@ function syncUpdates(wait = 0) {
   return syncing;
 }
 
-// Background long polling while the server runs.
-export function startTelegramPolling() {
+/** At server start: register the webhook, or poll when no webhook is in use. */
+export async function startTelegram() {
   if (!telegramConfigured()) {
     console.warn("Telegram is off: set TELEGRAM_BOT_TOKEN in .env to add technicians and send them job alerts.");
     return;
   }
-  let lastError = "";
-  const loop = async () => {
-    for (;;) {
-      try {
-        await syncUpdates(25);
-        lastError = "";
-      } catch (err) {
-        // 409: a webhook is set or another server process is polling. Back off quietly.
-        if (err.message !== lastError) console.error("Telegram polling:", err.message);
-        lastError = err.message;
-        await new Promise((r) => setTimeout(r, err.code === 409 ? 30000 : 10000));
-      }
+  const fixedUrl = process.env.TELEGRAM_WEBHOOK_URL?.trim();
+  if (fixedUrl && process.env.TELEGRAM_MODE !== "polling") {
+    await registerWebhook(fixedUrl).catch((err) => console.error("Telegram setWebhook failed:", err.message));
+    return;
+  }
+  try {
+    const info = await tg("getWebhookInfo");
+    if (info.url && process.env.TELEGRAM_MODE !== "polling") {
+      mode = "webhook";
+      console.log(`Telegram: the bot is answered by the webhook at ${info.url}; not polling here.`);
+      return;
     }
-  };
-  loop();
+    if (info.url) await tg("deleteWebhook", { drop_pending_updates: false }); // TELEGRAM_MODE=polling
+  } catch (err) {
+    console.error("Telegram getWebhookInfo failed:", err.message);
+  }
+  mode = "polling";
+  let lastError = "";
+  for (;;) {
+    if (mode !== "polling") return; // a webhook was registered meanwhile
+    try {
+      await syncUpdates(25);
+      lastError = "";
+    } catch (err) {
+      if (mode !== "polling") return;
+      // 409 because the live site has registered its webhook: stop polling here.
+      if (err.code === 409) {
+        const info = await tg("getWebhookInfo").catch(() => ({}));
+        if (info.url) {
+          mode = "webhook";
+          console.log(`Telegram: the bot is answered by the webhook at ${info.url}; stopped polling here.`);
+          return;
+        }
+      }
+      // 409: another server process is polling. Back off quietly.
+      if (err.message !== lastError) console.error("Telegram polling:", err.message);
+      lastError = err.message;
+      await new Promise((r) => setTimeout(r, err.code === 409 ? 30000 : 10000));
+    }
+  }
 }
 
 // ---------- linking a technician ----------
@@ -157,9 +260,10 @@ export async function findTelegramUser(mobile) {
     return { ok: false, reason: "NOT_CONFIGURED", message: "Telegram isn't set up on the server (TELEGRAM_BOT_TOKEN), so technicians can't be added yet." };
   }
   try {
-    // Pick up a number shared moments ago. If background polling is mid-request
-    // it is already receiving updates as they arrive, so don't wait for it.
-    if (!syncing) await syncUpdates(0).catch(() => {});
+    // Polling: pick up a number shared moments ago. If background polling is
+    // mid-request it receives updates as they arrive, so don't wait for it.
+    // (With the webhook, shared numbers are saved the moment they arrive.)
+    if (mode === "polling" && !syncing) await syncUpdates(0).catch(() => {});
     const { rows: [link] } = await query("SELECT telegram_user_id FROM telegram_contacts WHERE mobile = ?", [mobile]);
     if (link) return { ok: true, telegramUserId: Number(link.telegram_user_id) };
     const bot = await getBotUsername();

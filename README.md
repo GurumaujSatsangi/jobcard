@@ -162,8 +162,17 @@ Technician accounts made before this (without a mobile number) still work but
 get no alerts until an admin adds their mobile number. A technician who shares
 their number after their account exists is linked automatically.
 
-The app reads the bot's messages by polling, so no webhook is needed. Don't set
-a webhook on this bot: polling stops working while one is set.
+On the live site the bot uses a **webhook**: Telegram sends every message to
+`https://<site>/telegram/webhook`, which wakes the app even when cPanel has
+stopped it for being idle. The webhook is registered automatically on the
+first visit to the site's public address (only the `APP_URL` host, when set).
+To register a fixed address at start-up instead, set `TELEGRAM_WEBHOOK_URL`.
+
+A local development server polls Telegram instead, but only while no webhook
+is registered; once the live site has registered its webhook, the local server
+leaves the bot to it (the shared database still sees every linked number).
+`TELEGRAM_MODE=polling` forces polling and removes the webhook; don't set it on
+the live site.
 
 ## Photo checks and compression
 

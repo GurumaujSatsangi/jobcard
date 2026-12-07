@@ -5,7 +5,7 @@ import fs from "node:fs";
 import cookieParser from "cookie-parser";
 import crypto from "node:crypto";
 import { initDb } from "./db.js";
-import { startTelegramPolling } from "./telegram.js";
+import { startTelegram, telegramWebhookSetup, handleTelegramWebhook, WEBHOOK_PATH } from "./telegram.js";
 import apiRouter, { UPLOAD_DIR } from "./routes/api.js";
 import technicianRouter from "./routes/technician.js";
 import adminRouter from "./routes/admin.js";
@@ -65,6 +65,10 @@ app.get("/", (req, res) => {
 app.get("/dashboard", (_req, res) => res.render("dashboard", { title: "Online Job Card Portal" }));
 
 
+// Telegram bot updates (webhook), and registering the webhook on the live site.
+app.post(WEBHOOK_PATH, handleTelegramWebhook);
+app.use(telegramWebhookSetup);
+
 app.use("/api", apiRouter);
 app.use("/technician", technicianRouter);
 app.use("/admin", adminRouter);
@@ -88,4 +92,4 @@ app.use((err, req, res, _next) => {
 
 await initDb();
 app.listen(PORT, () => console.log(`Job Card Portal running at http://localhost:${PORT}`));
-startTelegramPolling();
+startTelegram();
