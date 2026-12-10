@@ -6,8 +6,9 @@
 // (stock is adjusted by the difference). After any change the job card's status
 // becomes MATERIAL ISSUED BY STORE IN-CHARGE and its materials_issued text is
 // rebuilt from all its slips, so the status tracker, PDFs and history show it.
+import { sendPdf } from "../send-pdf.js";
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
+import { limiter, emailKey } from "../rate-limit.js";
 import multer from "multer";
 import path from "node:path";
 import fs from "node:fs";
@@ -17,7 +18,7 @@ import { techNamesSql } from "../assignments.js";
 import { STATUS, STORE_UNITS, sectionLabel, arnFromParam } from "../constants.js";
 import { itemIssuesPdf } from "../item-issues-pdf.js";
 import { itemBarcodePng, keytagSheetPdf } from "../item-keytag.js";
-import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
+import { IMAGE_MIME, compressImage, tooLargeMessage } from "../image-pipeline.js";
 import { listMemos, createMemo } from "../memos.js";
 import { verifyStore, startSession, endSession, getStoreUser, requireStore, storeAuth } from "../auth/store-auth.js";
 import { loginActivityRouter } from "./login-activity.js";
@@ -39,6 +40,31 @@ const ISSUABLE = [STATUS.TECHNICIAN_ASSIGNED, STATUS.MATERIAL_ISSUED];
 
 const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const httpError = (status, message, extra = {}) => Object.assign(new Error(message), { status, expose: true, ...extra });
+
+// Repeated requests. The purchase and issue forms send a random requestKey;
+// a retry of the same form (after a timeout, a lost connection or a double
+// submit) sends the same key. The key is saved inside the transaction, so the
+// first request does the work and any repeat gets { repeat: <first result> }
+// instead of counting the stock again. (A repeat sent while the first is still
+// running waits for it at the INSERT.)
+const REQUEST_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const requestKeyOf = (body) => (typeof body?.requestKey === "string" && REQUEST_KEY_RE.test(body.requestKey) ? body.requestKey.toLowerCase() : null);
+async function claimRequest(tx, key, kind) {
+  if (!key) return null;
+  try {
+    await tx.query("INSERT INTO request_keys (request_key, kind) VALUES (?, ?)", [key, kind]);
+    return null;
+  } catch (err) {
+    if (err.errno === 1146) return null; // database older than this code: no check
+    if (err.code !== "ER_DUP_ENTRY") throw err;
+    const { rows: [r] } = await tx.query("SELECT kind, result FROM request_keys WHERE request_key = ?", [key]);
+    if (r.kind !== kind) throw httpError(409, "This form was already used for something else. Please reload the page and try again.");
+    return { repeat: r.result ? JSON.parse(r.result) : null };
+  }
+}
+async function saveRequestResult(tx, key, result) {
+  if (key) await tx.query("UPDATE request_keys SET result = ? WHERE request_key = ?", [JSON.stringify(result ?? null), key]).catch((err) => { if (err.errno !== 1146) throw err; });
+}
 const fmt = (d) => (d ? new Date(d).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) : null);
 
 // Quantities are handled as integer thousandths to avoid floating-point drift.
@@ -47,16 +73,23 @@ const fromMilli = (m) => (m / 1000).toFixed(3);
 const pretty = (v) => String(Number(v)); // "15.460" -> "15.46", "2.000" -> "2"
 
 const title = "Store Login";
-const loginLimiter = rateLimit({
+// Wrong passwords: per connection and per account, as for admins (admin.js).
+const lockedOut = (message) => (req, res) => {
+  storeAuth.record(req, "LOCKED", null, { identifier: typeof req.body?.email === "string" ? req.body.email.trim().slice(0, 255) : null });
+  res.status(429).render("store/login", { title, error: message, email: "" });
+};
+const loginLimiter = limiter("store-login-ip", {
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (req, res) => {
-    storeAuth.record(req, "LOCKED", null, { identifier: typeof req.body?.email === "string" ? req.body.email.trim().slice(0, 255) : null });
-    res.status(429).render("store/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" });
-  },
+  handler: lockedOut("Too many wrong attempts. Please wait 15 minutes and try again."),
+});
+const accountLimiter = limiter("store-login-account", {
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: emailKey,
+  handler: lockedOut("Too many wrong passwords for this account. Sign-in to it is paused for 15 minutes."),
 });
 
 // ---------- sign in / out ----------
@@ -66,7 +99,7 @@ router.get("/login", asyncRoute(async (req, res) => {
   res.render("store/login", { title, error: storeAuth.endedNotice(req, res), email: "" });
 }));
 
-router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
+router.post("/login", loginLimiter, accountLimiter, asyncRoute(async (req, res) => {
   const email = typeof req.body.email === "string" ? req.body.email.trim().slice(0, 255) : "";
   const account = await verifyStore(email, String(req.body.password ?? ""));
   if (!account) {
@@ -249,16 +282,19 @@ inv.get("/items/:id/keytag.png", asyncRoute(async (req, res) => {
 }));
 
 // Several keytags on A4 sheet(s). POSTed from a form (the id list can be long).
+// At most KEYTAG_MAX at a time: the PDF is drawn on the server's only thread.
+const KEYTAG_MAX = 400;
 inv.post("/keytags.pdf", asyncRoute(async (req, res) => {
-  const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 2000);
+  const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
   if (!ids.length) throw httpError(400, "Select at least one item.");
+  if (ids.length > KEYTAG_MAX) throw httpError(400, `At most ${KEYTAG_MAX} keytags can be downloaded at a time. Please download them in batches.`);
   const { rows } = await query(
     `SELECT item_code FROM inventory_items WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY item_code`,
     ids,
   );
   if (!rows.length) throw httpError(404, "None of the selected items exist.");
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="keytags-${rows.length}-items.pdf"` });
-  (await keytagSheetPdf(rows)).pipe(res);
+  sendPdf(res, await keytagSheetPdf(rows));
 }));
 
 async function findItem(id) {
@@ -337,14 +373,17 @@ inv.post("/items/:id/purchases", (req, res, next) => {
       for (const field of ["poFile", "invoiceFile"]) {
         const f = req.files?.[field]?.[0];
         if (f && IMAGE_MIME.has(f.mimetype)) {
-          try { req.files[field][0] = await compressImage(f); } catch {
-            throw httpError(400, "That photo could not be read. Please attach it again (JPG, PNG or WEBP).", { errors: { [field]: "Photo could not be read." } });
+          try { req.files[field][0] = await compressImage(f); } catch (err) {
+            const msg = tooLargeMessage(err) ?? "That photo could not be read. Please attach it again (JPG, PNG or WEBP).";
+            throw httpError(400, msg, { errors: { [field]: msg } });
           }
         }
       }
       const po = req.files?.poFile?.[0];
       const inv = req.files?.invoiceFile?.[0];
-      await withTransaction(async (tx) => {
+      const requestKey = requestKeyOf(body);
+      const repeated = await withTransaction(async (tx) => {
+        if (await claimRequest(tx, requestKey, `purchase:${item.id}`)) return true; // already added by the first request
         await tx.query("SELECT id FROM inventory_items WHERE id = ? FOR UPDATE", [item.id]);
         await tx.query(
           `INSERT INTO inventory_purchases
@@ -366,7 +405,10 @@ inv.post("/items/:id/purchases", (req, res, next) => {
           details: { itemId: item.id, purchaseHead: head, quantity: pretty(fromMilli(toMilli(qty))), rate: rate || null, remarks: remarks || null,
             poFile: po?.originalname ?? null, invoiceFile: inv?.originalname ?? null },
         });
+        await saveRequestResult(tx, requestKey, { itemId: item.id });
+        return false;
       });
+      if (repeated) await removeUploads(req); // this copy's files aren't needed
       const { rows: [fresh] } = await query("SELECT * FROM inventory_items WHERE id = ?", [item.id]);
       res.status(201).json(itemJson(fresh));
     } catch (err) {
@@ -407,7 +449,7 @@ inv.get("/items/:id/issues.pdf", asyncRoute(async (req, res) => {
   );
   const file = `issue-record-${item.item_code.replace(/[^\w.-]+/g, "-")}.pdf`;
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${file}"` });
-  itemIssuesPdf(item, rows).pipe(res);
+  sendPdf(res, itemIssuesPdf(item, rows));
 }));
 
 // ---------- issuing ----------
@@ -508,7 +550,10 @@ const lineText = (wanted, items) => lineList(wanted, items).map((l) => `${l.name
 // New slip for an ARN (first issue, or issuing more later).
 router.post("/api/job-cards/:arn/issues", asyncRoute(async (req, res) => {
   const { mrSlipNo, wanted } = readSlip(req.body);
+  const requestKey = requestKeyOf(req.body);
   const result = await withTransaction(async (tx) => {
+    const again = await claimRequest(tx, requestKey, "issue");
+    if (again) return again.repeat; // issued by the first request
     const jc = await loadJobCard(tx.query, req.params.arn, { lock: true });
     if (!jc) throw httpError(404, "No job card found with this ARN.");
     if (!ISSUABLE.includes(jc.status)) throw httpError(409, `Items can't be issued for a job card that is "${jc.status}".`);
@@ -525,6 +570,7 @@ router.post("/api/job-cards/:arn/issues", asyncRoute(async (req, res) => {
       summary: `Issued material for ${jc.arn} on MR slip ${mrSlipNo}: ${lines}.`,
       details: { issueId: insertId, mrSlipNo, items: lineList(wanted, items) },
     });
+    await saveRequestResult(tx, requestKey, { issueId: insertId, arn: jc.arn });
     return { issueId: insertId, arn: jc.arn };
   });
   res.status(201).json(result);
@@ -582,6 +628,7 @@ router.post("/api/memos", asyncRoute(async (req, res) => {
 // JSON errors for the store API.
 router.use((err, req, res, next) => {
   if (!req.path.startsWith("/api/")) return next(err);
+  if (res.headersSent) return next(err); // e.g. a PDF that failed half-way: the main handler ends it
   if (err.expose) return res.status(err.status).json({ error: err.message, errors: err.errors });
   console.error(err);
   res.status(500).json({ error: "Something went wrong. Please try again." });

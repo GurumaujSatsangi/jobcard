@@ -135,13 +135,40 @@ The passcode is printed once and stored only as a hash. For local testing, `npm 
 
 ### How login works
 
-- The passcode is found by HMAC (`PASSCODE_PEPPER`) and checked against a bcrypt hash. Wrong attempts are rate-limited (10 per 15 minutes per IP).
+- The passcode is found by HMAC (`PASSCODE_PEPPER`) and checked against a bcrypt hash. Wrong attempts are rate-limited (10 per 15 minutes per IP, and 200 a day for everyone together; see "Rate limits").
 - A successful login creates a row in `technician_sessions` and sets two httpOnly, SameSite=Strict cookies:
   - `jc_tat`: access token, a JWT valid for 15 minutes.
   - `jc_trt`: refresh token, valid for 7 days, stored only as a SHA-256 hash.
 - When the access token expires, the refresh token is swapped for a new pair (rotation). Replaying an old refresh token revokes the session.
 - Logging out, resetting a passcode or deactivating a technician revokes their sessions at once.
-- Set `NODE_ENV=production` so cookies are HTTPS-only, and `TRUST_PROXY=1` behind a reverse proxy.
+- Set `NODE_ENV=production` so cookies are HTTPS-only. Leave `TRUST_PROXY` unset on cPanel (the default trusts only LiteSpeed on the same machine); set it only behind a proxy on another machine, or visitors could fake their IP address.
+
+### Rate limits
+
+Counts are kept in MySQL (`rate_limits`, hashed keys, no IP addresses or
+emails), so they are shared by every portal process and survive restarts
+(cPanel stops an idle portal after 5 minutes, which used to reset them).
+
+| What | Limit |
+|---|---|
+| Check status by ARN (public) | 20 per 10 minutes and 200 a day per IP address |
+| Admin / store sign-in | 10 wrong passwords per 15 minutes per IP, and 10 per 15 minutes per account (from any IP) |
+| Technician sign-in | 10 wrong passcodes per 15 minutes per IP; after 200 wrong passcodes in a day, technician sign-in pauses for everyone until the day is over (signed-in technicians stay signed in) |
+| Vacation link | 6 code requests and 15 code attempts per 15 minutes per IP; 15 codes a day per link (5 tries each) |
+| Receipt uploads | 20 per 15 minutes per technician |
+| AC search, email search, AC details, statistics | 20-60 per minute per IP |
+| New job cards | 15 per 15 minutes per IP |
+
+Limits are per IP address because a device can't be recognised reliably (a
+script simply doesn't keep cookies). A whole office behind one address
+shares the ARN limit, which is why it is 20, not 3.
+
+### Health check
+
+`GET /healthz` answers 200 when the database is reachable, 503 when not (or
+while the portal is still starting). It also shows whether the cache works,
+how many emails are waiting or failed, and when Telegram last answered.
+Every server log line starts with the time (UTC).
 
 ## Structure
 
@@ -189,10 +216,13 @@ outgoing connections to Redis, so Redis is no longer used.
   change at once, even when cPanel runs several.
 - **Changes made outside the portal** (phpMyAdmin) aren't seen by the cache:
   run `node scripts/cache.js flush` afterwards. Copies also expire after
-  10 minutes anyway.
+  2 minutes anyway.
 - If `cache_versions` is missing (schema not updated yet) or can't be read,
   the portal simply reads MySQL directly.
-- `CACHE_ENABLED=false` turns it off; `CACHE_TTL_SECONDS` (600) and
+- Versions read in the last half second are reused, so a page with several
+  cached queries reads them once. Another process's change shows up within
+  that half second (`CACHE_VERSION_REUSE_MS`, 500; 0 reads them every time).
+- `CACHE_ENABLED=false` turns it off; `CACHE_TTL_SECONDS` (120) and
   `CACHE_MEMORY_MB` (32 per process) tune it.
 - **Check it:** `node scripts/cache.js status`.
 - **Measure it:** `node scripts/benchmark.js` writes
@@ -298,8 +328,15 @@ cd /home/fcroveif/home/fcroveif/jobcard && /home/fcroveif/nodevenv/home/fcroveif
 
 Without it, a technician who shares their number while the portal is asleep
 gets no reply until someone opens the portal (and after 24 hours Telegram
-drops the message). `telegram-sync.log` lists how many messages each run
-handled, and any errors.
+drops the message). The same job sends emails waiting for a retry (see
+below). `telegram-sync.log` lists how many messages each run handled, and any
+errors.
+
+**Emails are retried.** Every email to an indentor is saved in
+`email_outbox` before it is sent. If sending fails it is tried again after
+1, 5, 15 and 30 minutes, then 1, 2 and 4 hours (8 tries), by the portal and
+by the cron job above. Sent emails are kept 30 days, failed ones 90.
+`/healthz` shows how many are waiting or failed.
 
 **If the hosting blocks Telegram** (on the server,
 `curl -m 15 https://api.telegram.org/` times out), the portal can neither send

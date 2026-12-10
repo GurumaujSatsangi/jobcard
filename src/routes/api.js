@@ -1,11 +1,11 @@
 import { Router } from "express";
 import multer from "multer";
-import rateLimit from "express-rate-limit";
+import { limiter } from "../rate-limit.js";
 import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import { query, cachedQuery, withTransaction, nextArnNumber } from "../db.js";
-import { IMAGE_MIME, compressImage } from "../image-pipeline.js";
+import { IMAGE_MIME, compressImage, tooLargeMessage } from "../image-pipeline.js";
 import { notifySubmitted } from "../mailer.js";
 import { techniciansOfJob } from "../assignments.js";
 import {
@@ -59,11 +59,9 @@ function acView(row) {
 // "Forgot the CREW Serial Number?": find ACs by the faculty / staff / in-charge
 // name. Every word typed must appear in the name, so "durga basak" matches
 // "Prof. Durga Basak". Public, so rate-limited and capped at 50 results.
-const nameSearchLimiter = rateLimit({
+const nameSearchLimiter = limiter("ac-search", {
   windowMs: 60 * 1000,
   limit: 30,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: { error: "Too many searches. Please wait a minute and try again." },
 });
 
@@ -100,11 +98,9 @@ router.get("/ac-search", nameSearchLimiter, async (req, res, next) => {
 
 // Check status by email: list an indentor's applications (ARN, name, date).
 // Public, so rate-limited and limited to official addresses.
-const emailSearchLimiter = rateLimit({
+const emailSearchLimiter = limiter("email-search", {
   windowMs: 60 * 1000,
   limit: 20,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   message: { error: "Too many searches. Please wait a minute and try again." },
 });
 
@@ -134,7 +130,16 @@ router.get("/job-cards-by-email", emailSearchLimiter, async (req, res, next) => 
 });
 
 // Look up an AC by its CREW serial number ("IACS/CREW/AC/00001", "00001" or "1").
-router.get("/ac/:crew", async (req, res, next) => {
+// Public look-ups the pages make on their own (AC details while typing the
+// CREW Serial Number, the home page statistics): a generous limit, enough for
+// any person, that still stops a script.
+const lookupLimiter = limiter("lookup", {
+  windowMs: 60 * 1000,
+  limit: 60,
+  message: { error: "Too many requests. Please wait a minute and try again." },
+});
+
+router.get("/ac/:crew", lookupLimiter, async (req, res, next) => {
   try {
     const crew = normalizeCrewSerial(req.params.crew);
     const { rows } = await cachedQuery("SELECT * FROM ac_units WHERE crew_serial_number = ?", [crew]);
@@ -153,7 +158,7 @@ router.get("/ac/:crew", async (req, res, next) => {
 
 // Counts for the home page charts (all time). Served from the memory cache
 // until a job card or preventive service is added or removed.
-router.get("/stats", async (_req, res, next) => {
+router.get("/stats", lookupLimiter, async (_req, res, next) => {
   try {
     const { rows: bySection } = await cachedQuery("SELECT section, COUNT(*) AS n FROM job_cards GROUP BY section");
     const { rows: [ps] } = await cachedQuery("SELECT COUNT(*) AS n FROM preventive_services");
@@ -168,8 +173,22 @@ router.get("/stats", async (_req, res, next) => {
   }
 });
 
-// Check the status of a job card by ARN.
-router.get("/job-cards/:arn", async (req, res, next) => {
+// Check the status of a job card by ARN. Public, and ARNs run in sequence, so
+// one connection may check at most 20 ARNs in 10 minutes and 200 in a day:
+// plenty for people (a whole office shares one address), far too few for a
+// script reading every job card. Counts are per IP address (see rate-limit.js).
+const arnLookupBurst = limiter("arn-10min", {
+  windowMs: 10 * 60 * 1000,
+  limit: 20,
+  message: { error: "Too many status checks from this connection. Please wait 10 minutes and try again." },
+});
+const arnLookupDaily = limiter("arn-day", {
+  windowMs: 24 * 3600 * 1000,
+  limit: 200,
+  message: { error: "Too many status checks from this connection today. Please try again tomorrow, or contact the Help Desk." },
+});
+
+router.get("/job-cards/:arn", arnLookupDaily, arnLookupBurst, async (req, res, next) => {
   try {
     const arn = arnFromParam(req.params.arn);
     const { rows } = await cachedQuery(
@@ -299,11 +318,9 @@ const removeFiles = (files = []) =>
 
 // Public form: at most 15 job cards per 15 minutes from one address (only
 // successful submissions count).
-const submitLimiter = rateLimit({
+const submitLimiter = limiter("submit", {
   windowMs: 15 * 60 * 1000,
   limit: 15,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   skipFailedRequests: true,
   message: { error: "Too many job cards submitted from this connection. Please wait 15 minutes and try again." },
 });
@@ -353,9 +370,9 @@ router.post("/job-cards", submitLimiter, (req, res, next) => {
       for (const [i, f] of (req.files ?? []).entries()) {
         if (IMAGE_MIME.has(f.mimetype)) req.files[i] = await compressImage(f);
       }
-    } catch {
+    } catch (err) {
       await removeFiles(req.files);
-      const msg = "One of the photos could not be read. Please attach it again (JPG, PNG or WEBP).";
+      const msg = tooLargeMessage(err) ?? "One of the photos could not be read. Please attach it again (JPG, PNG or WEBP).";
       return res.status(400).json({ error: msg, errors: { attachments: msg } });
     }
 

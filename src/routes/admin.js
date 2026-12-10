@@ -1,7 +1,8 @@
 // Admin panel: sign-in, dashboard page and the JSON API behind its three cards
 // (job cards, AC database, preventive services), plus protected file viewing.
+import { sendPdf } from "../send-pdf.js";
 import express, { Router } from "express";
-import rateLimit from "express-rate-limit";
+import { limiter, emailKey } from "../rate-limit.js";
 import path from "node:path";
 import fs from "node:fs";
 import { query, cachedQuery, withTransaction, nextArnNumber, nextPreventiveRef, PREVENTIVE_COLUMNS } from "../db.js";
@@ -63,16 +64,26 @@ const httpError = (status, message) => Object.assign(new Error(message), { statu
 // ---------- sign in / out ----------
 
 const title = "Admin Login";
-const loginLimiter = rateLimit({
+// Wrong passwords: at most 10 in 15 minutes from one connection, and 10 in 15
+// minutes for one account from anywhere (so a guesser with many addresses is
+// stopped too). Only failed attempts count. The counts are shared by every
+// portal process and survive restarts (see rate-limit.js).
+const lockedOut = (message) => (req, res) => {
+  adminAuth.record(req, "LOCKED", null, { identifier: text(req.body?.email, 255) });
+  res.status(429).render("admin/login", { title, error: message, email: "" });
+};
+const loginLimiter = limiter("admin-login-ip", {
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (req, res) => {
-    adminAuth.record(req, "LOCKED", null, { identifier: text(req.body?.email, 255) });
-    res.status(429).render("admin/login", { title, error: "Too many wrong attempts. Please wait 15 minutes and try again.", email: "" });
-  },
+  handler: lockedOut("Too many wrong attempts. Please wait 15 minutes and try again."),
+});
+const accountLimiter = limiter("admin-login-account", {
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: emailKey,
+  handler: lockedOut("Too many wrong passwords for this account. Sign-in to it is paused for 15 minutes."),
 });
 
 router.get("/login", asyncRoute(async (req, res) => {
@@ -80,7 +91,7 @@ router.get("/login", asyncRoute(async (req, res) => {
   res.render("admin/login", { title, error: adminAuth.endedNotice(req, res), email: "" });
 }));
 
-router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
+router.post("/login", loginLimiter, accountLimiter, asyncRoute(async (req, res) => {
   const email = text(req.body.email, 255);
   const admin = await verifyAdmin(email, String(req.body.password ?? ""));
   if (!admin) {
@@ -655,7 +666,7 @@ router.get("/api/job-cards/:arn/jobcard.pdf", asyncRoute(async (req, res) => {
   if (!jc.assigned_at) throw httpError(409, "Assign a technician first; the job card PDF is available after that.");
   jc.techs = await techniciansOfJob(jc.id);
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="jobcard-${jc.arn.replaceAll("/", "-")}.pdf"` });
-  jobCardPdf(jc).pipe(res);
+  sendPdf(res, jobCardPdf(jc));
 }));
 
 router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
@@ -859,7 +870,7 @@ router.get("/api/ac-units/:sr/keytag.pdf", asyncRoute(async (req, res) => {
   if (!ac) throw httpError(404, "AC not found.");
   const file = `keytag-${ac.crew_serial_number.replace(/\//g, "-")}.pdf`;
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${file}"` });
-  keytagPdf(ac.crew_serial_number).pipe(res);
+  sendPdf(res, keytagPdf(ac.crew_serial_number));
 }));
 
 // Service history PDF: AC details plus every job card for it. Not stored.
@@ -873,7 +884,7 @@ router.get("/api/ac-units/:sr/history.pdf", asyncRoute(async (req, res) => {
   );
   const file = `ac-data-${ac.crew_serial_number.replace(/\//g, "-")}.pdf`;
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${file}"` });
-  serviceHistoryPdf(ac, jobs).pipe(res);
+  sendPdf(res, serviceHistoryPdf(ac, jobs));
 }));
 
 // The number the next new AC will get (shown in the Add AC form).
@@ -902,15 +913,19 @@ router.get("/api/ac-units/ids", asyncRoute(async (req, res) => {
 }));
 
 // Keytags of several ACs, 4 per A4 page. POSTed from a form (the list can be long).
+// At most KEYTAG_MAX (100 pages) at a time: the PDF is drawn on the server's
+// only thread, and a much bigger one would hold up every other user meanwhile.
+const KEYTAG_MAX = 400;
 router.post("/api/ac-units/keytags.pdf", asyncRoute(async (req, res) => {
-  const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 5000);
+  const ids = String(req.body?.ids ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
   if (!ids.length) throw httpError(400, "Select at least one AC.");
+  if (ids.length > KEYTAG_MAX) throw httpError(400, `At most ${KEYTAG_MAX} keytags can be downloaded at a time. Please download them in batches.`);
   const { rows } = await query(
     `SELECT crew_serial_number FROM ac_units WHERE sr_no IN (${ids.map(() => "?").join(",")}) ORDER BY sr_no`, ids,
   );
   if (!rows.length) throw httpError(404, "None of the selected ACs exist.");
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="ac-keytags-${rows.length}.pdf"` });
-  keytagSheetPdf(rows.map((r) => r.crew_serial_number)).pipe(res);
+  sendPdf(res, keytagSheetPdf(rows.map((r) => r.crew_serial_number)));
 }));
 
 router.get("/api/ac-units", asyncRoute(async (req, res) => {
@@ -1151,7 +1166,7 @@ router.get("/api/preventive/services/:ref/receipt.pdf", asyncRoute(async (req, r
   );
   if (!ps) throw httpError(404, "Preventive service not found.");
   res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="preventive-${ps.ref.replaceAll("/", "-")}.pdf"` });
-  preventivePdf(ps).pipe(res);
+  sendPdf(res, preventivePdf(ps));
 }));
 
 router.get("/api/preventive/services", asyncRoute(async (req, res) => {
@@ -1385,6 +1400,7 @@ router.get("/api/log-book.csv", asyncRoute(async (req, res) => {
 // JSON errors for the admin API.
 router.use((err, req, res, next) => {
   if (!req.path.startsWith("/api/") && !req.path.startsWith("/files/")) return next(err);
+  if (res.headersSent) return next(err); // e.g. a PDF that failed half-way: the main handler ends it
   if (err.expose) return res.status(err.status).json({ error: err.message, errors: err.errors, ...err.extra });
   console.error(err);
   res.status(500).json({ error: "Something went wrong. Please try again." });

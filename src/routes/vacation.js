@@ -2,7 +2,7 @@
 // one-hour session showing the job cards submitted in the vacation's dates.
 import { Router } from "express";
 import crypto from "node:crypto";
-import rateLimit from "express-rate-limit";
+import { limiter as sharedLimiter } from "../rate-limit.js";
 import { query } from "../db.js";
 import { SECTIONS, STATUS, sectionLabel, REJECTION_REASONS, arnFromParam, arnPath } from "../constants.js";
 import { techNamesSql, techniciansOfJob } from "../assignments.js";
@@ -27,18 +27,22 @@ const COOKIE = "jc_vac";
 const isProd = process.env.NODE_ENV === "production";
 const cookieOpts = (token) => ({ httpOnly: true, secure: isProd, sameSite: "lax", path: `/vacation/${token}` });
 
-const limiter = (limit, message) => rateLimit({
+// Per connection; the counts are shared and survive restarts (rate-limit.js).
+const limiter = (name, limit, message) => sharedLimiter(name, {
   windowMs: 15 * 60 * 1000,
   limit,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   handler: (req, res) => res.status(429).render("vacation", {
     ...base(req.vacation), mode: "email", error: message, email: "",
     maskedEmail: req.vacation ? maskEmail(req.vacation.email) : "", notice: null,
   }),
 });
-const otpLimiter = limiter(6, "Too many codes requested. Please wait 15 minutes and try again.");
-const verifyLimiter = limiter(15, "Too many attempts. Please wait 15 minutes and try again.");
+const otpLimiter = limiter("vacation-otp", 6, "Too many codes requested. Please wait 15 minutes and try again.");
+const verifyLimiter = limiter("vacation-verify", 15, "Too many attempts. Please wait 15 minutes and try again.");
+
+// Per link, whoever asks: at most 15 codes a day. Each code allows
+// OTP_MAX_ATTEMPTS tries, so nobody can try more than 75 of the million
+// possible codes a day, from any number of connections.
+const CODES_PER_DAY = 15;
 
 // Common view values.
 const base = (v) => ({
@@ -149,6 +153,14 @@ router.post("/:token/otp", otpLimiter, asyncRoute(async (req, res) => {
   });
   if (!email) return page("Enter your email address.");
   if (email !== v.email.toLowerCase()) return page("This email address doesn't match the one this link was sent to.");
+
+  const { rows: [today] } = await query(
+    "SELECT COUNT(*) AS n FROM vacation_otps WHERE vacation_id = ? AND created_at > UTC_TIMESTAMP(3) - INTERVAL 1 DAY",
+    [v.id],
+  );
+  if (Number(today.n) >= CODES_PER_DAY) {
+    return page("Too many codes have been requested for this link today. Please try again tomorrow, or contact the Help Desk.");
+  }
 
   // One code a minute at most.
   const { rows: [recent] } = await query(

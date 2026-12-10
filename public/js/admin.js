@@ -364,14 +364,18 @@ const statusPill = (s) =>
   }
 
   // Keytags of several ACs: the selection is kept across pages and searches.
+  // At most KEYTAG_MAX at a time (the server refuses more).
+  const KEYTAG_MAX = 400;
   const acSelected = new Set();
   const syncKeytags = () => {
     const n = acSelected.size;
     const pages = Math.ceil(n / 4);
-    $("#acKeytagCount").innerHTML = n
-      ? `<strong>${n}</strong> AC${n === 1 ? "" : "s"} selected for keytags (${pages} A4 page${pages === 1 ? "" : "s"})`
-      : "Tick ACs to download their keytags together (4 per A4 page).";
-    $("#acKeytagDownload").disabled = !n;
+    $("#acKeytagCount").innerHTML = n > KEYTAG_MAX
+      ? `<strong>${n}</strong> ACs selected. At most ${KEYTAG_MAX} keytags can be downloaded at a time; please download them in batches.`
+      : n
+        ? `<strong>${n}</strong> AC${n === 1 ? "" : "s"} selected for keytags (${pages} A4 page${pages === 1 ? "" : "s"})`
+        : "Tick ACs to download their keytags together (4 per A4 page).";
+    $("#acKeytagDownload").disabled = !n || n > KEYTAG_MAX;
     $("#acKeytagClear").hidden = !n;
     $("#acKeytagIds").value = [...acSelected].sort((a, b) => a - b).join(",");
   };

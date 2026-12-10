@@ -126,6 +126,12 @@ useVersionStore({
   },
 });
 
+/**
+ * One statement, without the cache bookkeeping. Only for tables that are never
+ * read through the cache (rate_limits, email_outbox, request_keys).
+ */
+export const plainQuery = (sql, params) => direct(sql, params);
+
 // Outside a transaction every statement commits at once, so a change bumps
 // the versions of its tables right away (see cache.js).
 export async function query(sql, params) {
@@ -684,6 +690,42 @@ const SCHEMA = [
      KEY activity_log_target_idx (target)
    ) ${TABLE_OPTS}`,
 
+  // Rate limits (see rate-limit.js): one row per limiter and visitor (or
+  // account), shared by every portal process and kept across restarts. The
+  // key is a hash, so no IP address or email is stored here.
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+     k         CHAR(64)     NOT NULL PRIMARY KEY,
+     hits      INT UNSIGNED NOT NULL,
+     reset_at  DATETIME(3)  NOT NULL,
+     KEY rate_limits_reset_idx (reset_at)
+   ) ${TABLE_OPTS}`,
+
+  // Emails waiting to be sent (see mailer.js): a failed email is tried again
+  // later instead of being lost.
+  `CREATE TABLE IF NOT EXISTS email_outbox (
+     id               INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     created_at       DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     to_addr          VARCHAR(255) NOT NULL,
+     subject          VARCHAR(255) NOT NULL,
+     body             MEDIUMTEXT   NOT NULL,
+     status           VARCHAR(8)   NOT NULL DEFAULT 'PENDING',
+     attempts         INT UNSIGNED NOT NULL DEFAULT 0,
+     next_attempt_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     last_error       VARCHAR(500),
+     sent_at          DATETIME(3),
+     KEY email_outbox_due_idx (status, next_attempt_at)
+   ) ${TABLE_OPTS}`,
+
+  // Store forms send a random key with each purchase / issue slip; the same
+  // key again returns the first result instead of counting the stock twice.
+  `CREATE TABLE IF NOT EXISTS request_keys (
+     request_key  CHAR(36)    NOT NULL PRIMARY KEY,
+     kind         VARCHAR(16) NOT NULL,
+     result       TEXT,
+     created_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     KEY request_keys_time_idx (created_at)
+   ) ${TABLE_OPTS}`,
+
   // Schema updates that have finished (see initDb).
   `CREATE TABLE IF NOT EXISTS schema_migrations (
      id          VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -807,6 +849,7 @@ const ONCE = [
   "2026-12-cache-versions",
   "2026-12-one-session-per-account",
   "2026-12-activity-log",
+  "2026-12-reliability-tables",
 ];
 
 async function done(id) {
@@ -1087,6 +1130,10 @@ async function migrate() {
       }
     }
   });
+
+  // rate_limits, email_outbox and request_keys come with the schema above;
+  // this records that this database has them.
+  await once("2026-12-reliability-tables", async () => true);
 
   if (await acUnitsNeedsUpgrade()) {
     console.warn("ac_units uses the old layout. Run `npm run import:ac -- <path to AC data sheet .csv>` to upgrade and load it.");

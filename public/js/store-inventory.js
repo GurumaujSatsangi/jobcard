@@ -23,6 +23,17 @@ async function api(url, { method = "GET", body, form } = {}) {
   return data;
 }
 
+// The same form sent again (a retry after a timeout or a lost connection)
+// carries the same requestKey, so the server records it only once. A changed
+// form gets a new key; so does the next one after a success.
+const newRequestKey = () => (crypto.randomUUID?.() ?? "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+  (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)));
+let lastRequest = null; // { sig, key }
+const requestKeyFor = (sig) => {
+  if (lastRequest?.sig !== sig) lastRequest = { sig, key: newRequestKey() };
+  return lastRequest.key;
+};
+
 /* ---------- views ---------- */
 
 function show(view) {
@@ -83,12 +94,15 @@ function renderList() {
 }
 
 // Keytag selection bar + "select all shown" box.
+const KEYTAG_MAX = 400; // per download (the server refuses more)
 function syncSelection() {
   const n = selected.size;
-  $("keytagCount").innerHTML = n
-    ? `<strong>${n}</strong> item${n === 1 ? "" : "s"} selected for keytags`
-    : "Select items to download their barcode keytags together.";
-  $("keytagDownload").disabled = !n;
+  $("keytagCount").innerHTML = n > KEYTAG_MAX
+    ? `<strong>${n}</strong> items selected. At most ${KEYTAG_MAX} keytags can be downloaded at a time; please download them in batches.`
+    : n
+      ? `<strong>${n}</strong> item${n === 1 ? "" : "s"} selected for keytags`
+      : "Select items to download their barcode keytags together.";
+  $("keytagDownload").disabled = !n || n > KEYTAG_MAX;
   $("keytagClear").hidden = !n;
   $("keytagIds").value = [...selected].join(",");
   const all = $("invSelectAll");
@@ -256,7 +270,11 @@ $("purchaseForm").addEventListener("submit", (e) => {
   }
   if (Object.keys(errors).length) return showErrors(form, { message: "Please correct the highlighted fields.", errors });
   submitting(form, async () => {
-    const updated = await api(`${API}/items/${i.id}/purchases`, { method: "POST", form: new FormData(form) });
+    const fd = new FormData(form);
+    const sig = JSON.stringify([i.id, ...[...fd].map(([k, v]) => [k, v instanceof File ? `${v.name}:${v.size}` : v])]);
+    fd.append("requestKey", requestKeyFor(sig));
+    const updated = await api(`${API}/items/${i.id}/purchases`, { method: "POST", form: fd });
+    lastRequest = null;
     await loadList();
     show("list");
     note(`Added ${qty} ${i.unit} to ${i.code}. Now in stock: ${updated.available} ${i.unit}.`);

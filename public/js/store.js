@@ -248,6 +248,17 @@ $("cartLines").addEventListener("click", (e) => {
   setQty(byId(id), 0);
 });
 
+// The same form sent again (a retry after a timeout or a lost connection)
+// carries the same requestKey, so the server records it only once. A changed
+// form gets a new key; so does the next one after a success.
+const newRequestKey = () => (crypto.randomUUID?.() ?? "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+  (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)));
+let lastRequest = null; // { sig, key }
+const requestKeyFor = (sig) => {
+  if (lastRequest?.sig !== sig) lastRequest = { sig, key: newRequestKey() };
+  return lastRequest.key;
+};
+
 /* ---------- submit ---------- */
 
 $("issueSubmitBtn").addEventListener("click", async () => {
@@ -269,7 +280,11 @@ $("issueSubmitBtn").addEventListener("click", async () => {
   try {
     const editing = state.editing;
     if (editing) await api(`/store/api/issues/${editing.id}`, { method: "PUT", body });
-    else await api(`/store/api/job-cards/${arnPath(state.job.arn)}/issues`, { method: "POST", body });
+    else {
+      const requestKey = requestKeyFor(JSON.stringify([state.job.arn, body]));
+      await api(`/store/api/job-cards/${arnPath(state.job.arn)}/issues`, { method: "POST", body: { ...body, requestKey } });
+      lastRequest = null;
+    }
     await loadJob(state.job.arn, editing ? `MR Slip ${mr} updated.` : `Items issued on MR Slip ${mr}.`);
   } catch (err) {
     $("issueError").innerHTML = `<i class="bi bi-exclamation-circle" aria-hidden="true"></i><span>${esc(err.message)}</span>`;

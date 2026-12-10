@@ -13,9 +13,15 @@
 // Microsoft Graph:
 //   MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET (app registration with Mail.Send)
 //
-// Emails are sent in the background: a mail problem never blocks or fails a
-// submission or an assignment; it is only logged.
+// Emails to indentors are sent in the background: a mail problem never blocks
+// or fails a submission or an assignment. Each one is first saved in the
+// email_outbox table and then sent; if sending fails it is tried again later
+// (after 1, 5, 15, 30 minutes, then 1, 2 and 4 hours; 8 tries in all), by the
+// portal and by the every-minute cron script (scripts/telegram-sync.js), so a
+// mail outage of a few hours loses nothing. Codes and links that the person is
+// waiting for on screen (vacation mode) are sent at once instead.
 import nodemailer from "nodemailer";
+import { plainQuery } from "./db.js";
 
 const env = (k) => process.env[k]?.trim();
 const smtpConfigured = () => Boolean(env("SMTP_USER") && env("SMTP_PASS"));
@@ -128,10 +134,94 @@ async function sendReported(mail) {
   }
 }
 
-/** Fire-and-forget: send if email is set up, log any problem. */
+// ---------- outbox (retries) ----------
+
+const RETRY_MINUTES = [1, 5, 15, 30, 60, 120, 240];
+const MAX_ATTEMPTS = RETRY_MINUTES.length + 1;
+const NO_TABLE = 1146;
+
+/** Fire-and-forget: save the email in the outbox and send it (retried later if that fails). */
 function notify(mail) {
   if (!mailConfigured() || !mail.to) return;
-  sendMail(mail).catch((err) => console.error(`Email to ${mail.to} not sent:`, err.message));
+  (async () => {
+    let id;
+    try {
+      ({ insertId: id } = await plainQuery(
+        "INSERT INTO email_outbox (to_addr, subject, body) VALUES (?, ?, ?)",
+        [String(mail.to).slice(0, 255), String(mail.subject).slice(0, 255), JSON.stringify(mail)],
+      ));
+    } catch (err) {
+      // No outbox (database older than this code, or MySQL down): send once, as before.
+      if (err?.errno !== NO_TABLE) console.error("Email outbox not available:", err.message);
+      return sendMail(mail).catch((e) => console.error(`Email to ${mail.to} not sent:`, e.message));
+    }
+    await deliver(id);
+  })().catch((err) => console.error("Email outbox:", err.message));
+}
+
+// Send one outbox email. The row is claimed first (next try pushed 5 minutes
+// ahead), so two processes never send the same email at the same time.
+async function deliver(id) {
+  const { rowCount: claimed } = await plainQuery(
+    `UPDATE email_outbox SET attempts = attempts + 1, next_attempt_at = UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE
+      WHERE id = ? AND status = 'PENDING' AND next_attempt_at <= UTC_TIMESTAMP(3)`,
+    [id],
+  );
+  if (!claimed) return;
+  const { rows: [row] } = await plainQuery("SELECT to_addr, body, attempts FROM email_outbox WHERE id = ?", [id]);
+  try {
+    await sendMail(JSON.parse(row.body));
+    await plainQuery("UPDATE email_outbox SET status = 'SENT', sent_at = UTC_TIMESTAMP(3), last_error = NULL WHERE id = ?", [id]);
+  } catch (err) {
+    const tries = Number(row.attempts);
+    const giveUp = tries >= MAX_ATTEMPTS;
+    const wait = RETRY_MINUTES[Math.min(tries, RETRY_MINUTES.length) - 1];
+    await plainQuery(
+      "UPDATE email_outbox SET status = ?, next_attempt_at = UTC_TIMESTAMP(3) + INTERVAL ? MINUTE, last_error = ? WHERE id = ?",
+      [giveUp ? "FAILED" : "PENDING", wait, String(err.message).slice(0, 500), id],
+    );
+    console.error(`Email to ${row.to_addr} not sent (try ${tries} of ${MAX_ATTEMPTS}${giveUp ? ", giving up" : `, next try in ${wait} min`}):`, err.message);
+  }
+}
+
+/** Send the outbox emails whose next try is due. Returns how many were tried. */
+export async function flushOutbox(limit = 20) {
+  if (!mailConfigured()) return 0;
+  const { rows } = await plainQuery(
+    "SELECT id FROM email_outbox WHERE status = 'PENDING' AND next_attempt_at <= UTC_TIMESTAMP(3) ORDER BY id LIMIT ?",
+    [limit],
+  );
+  for (const r of rows) await deliver(r.id);
+  return rows.length;
+}
+
+/** In the portal: retry due emails every minute. */
+export function startOutbox() {
+  const run = () => flushOutbox().catch((err) => { if (err?.errno !== NO_TABLE) console.error("Email outbox:", err.message); });
+  run();
+  setInterval(run, 60_000).unref();
+}
+
+/** Counts for /healthz. */
+export async function outboxStats() {
+  const { rows } = await plainQuery(
+    `SELECT status, COUNT(*) AS n FROM email_outbox
+      WHERE status <> 'SENT' OR sent_at > UTC_TIMESTAMP(3) - INTERVAL 1 DAY GROUP BY status`,
+  );
+  const by = Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
+  return { pending: by.PENDING ?? 0, failed: by.FAILED ?? 0, sentLastDay: by.SENT ?? 0 };
+}
+
+/** Sent emails hold personal details: keep them 30 days (failed ones 90). */
+export async function pruneOutbox() {
+  try {
+    await plainQuery(
+      `DELETE FROM email_outbox WHERE (status = 'SENT' AND sent_at < UTC_TIMESTAMP(3) - INTERVAL 30 DAY)
+                                  OR (status = 'FAILED' AND created_at < UTC_TIMESTAMP(3) - INTERVAL 90 DAY)`,
+    );
+  } catch (err) {
+    if (err?.errno !== NO_TABLE) console.error("Pruning the email outbox failed:", err.message);
+  }
 }
 
 // ---------- templates ----------

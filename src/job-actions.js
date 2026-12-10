@@ -110,11 +110,12 @@ export async function assignTechnicians(arn, body, { log } = {}) {
     description: jc.description,
     team: techs.map((t) => t.name),
   }, { reassigned: Boolean(jc.technician_id) });
-  const telegramAlerts = [];
-  for (const t of added) {
-    telegramAlerts.push({ name: t.name, child: t.role === "CHILD", status: await sendTechnicianAlert(t.telegram_user_id, text) });
-  }
-  for (const r of removed) if (r.telegram_user_id) await sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn));
+  // All messages at once (each gives up after 8 s, and never throws), so a
+  // slow Telegram keeps the admin waiting 8 s at most, not 8 s per person.
+  const [telegramAlerts] = await Promise.all([
+    Promise.all(added.map(async (t) => ({ name: t.name, child: t.role === "CHILD", status: await sendTechnicianAlert(t.telegram_user_id, text) }))),
+    Promise.all(removed.filter((r) => r.telegram_user_id).map((r) => sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn)))),
+  ]);
   // Email the indentor who the technicians are (only when the team changed).
   if (added.length || removed.length) {
     notifyAssigned(
@@ -168,7 +169,7 @@ export async function rejectJobCard(arn, body, byName, { log } = {}) {
     if (log) await log(tx, { jc, reason: REJECTION_REASONS[reasonKey], remarks, previousStatus: jc.status });
     return { jc, removed };
   });
-  for (const r of removed) if (r.telegram_user_id) await sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn));
+  await Promise.all(removed.filter((r) => r.telegram_user_id).map((r) => sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn))));
   notifyRejected(
     { arn: jc.arn, email: jc.email, firstName: jc.first_name, lastName: jc.last_name },
     { reason: REJECTION_REASONS[reasonKey], remarks },

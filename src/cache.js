@@ -14,20 +14,26 @@
 //   the import scripts go through db.js too, so every process sees them.
 // - Before using a copy, the process reads the current versions: one small
 //   primary-key read of a tiny table on the local MySQL, much cheaper than the
-//   lists, searches and counts it replaces.
+//   lists, searches and counts it replaces. Versions read in the last
+//   CACHE_VERSION_REUSE_MS (default 500 ms) are reused, so a page that runs
+//   several cached queries, or several visitors at once, need one read, not
+//   one per query. A change made by this process forgets the reused versions
+//   at once; a change made by another process is seen within that half second.
 // - Versions are read *before* MySQL is queried, so a result read while a
 //   change is being committed is saved under the old version and never used.
-// - Entries expire after CACHE_TTL_SECONDS (default 10 minutes) as a safety
+// - Entries expire after CACHE_TTL_SECONDS (default 2 minutes) as a safety
 //   net for changes made outside the portal (e.g. in phpMyAdmin). After such a
 //   change run: node scripts/cache.js flush
-// - If raising a version fails, this process stops using cached copies until
-//   it succeeds. If the versions can't be read, MySQL is queried directly.
+// - Raising a version is tried 3 times (within about 1.5 s). If it still
+//   fails, this process stops using cached copies until it succeeds, and the
+//   other processes notice the change at the latest when their copies expire. If the versions can't be read, MySQL is queried directly.
 //
 // .env: CACHE_ENABLED=false     turns the cache off (every read goes to MySQL)
-//       CACHE_TTL_SECONDS=600   CACHE_MEMORY_MB=32
+//       CACHE_TTL_SECONDS=120   CACHE_MEMORY_MB=32   CACHE_VERSION_REUSE_MS=500
 import crypto from "node:crypto";
 
-const TTL = Math.max(10, Number(process.env.CACHE_TTL_SECONDS) || 600);
+const TTL = Math.max(10, Number(process.env.CACHE_TTL_SECONDS) || 120);
+const VERSION_REUSE_MS = Math.max(0, Math.min(5000, Number(process.env.CACHE_VERSION_REUSE_MS ?? 500)));
 const MEMORY_BUDGET = Math.max(1, Number(process.env.CACHE_MEMORY_MB) || 32) * 1024 * 1024;
 const ALL = "_all"; // version raised by schema changes and "flush": invalidates everything
 
@@ -63,6 +69,8 @@ const ident = /`?([A-Za-z_][A-Za-z0-9_]*)`?/.source;
 const READ_RE = new RegExp(`\\b(?:FROM|JOIN)\\s+${ident}`, "gi");
 const WRITE_RE = new RegExp(`\\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\\s+${ident}`, "gi");
 const NOT_TABLES = new Set(["select", "dual", "lateral", "ignore", "if", "exists", "not"]);
+// Bookkeeping tables, never read through the cache: changing them invalidates nothing.
+const UNCACHED = new Set(["cache_versions", "rate_limits", "email_outbox", "request_keys"]);
 
 const tablesIn = (sql, re) =>
   [...new Set([...sql.matchAll(re)].map((m) => m[1].toLowerCase()).filter((t) => !NOT_TABLES.has(t)))];
@@ -80,7 +88,8 @@ export function writtenTables(sql, affected) {
   if (/^(SELECT|SHOW|SET |EXPLAIN|CREATE)/.test(head)) return null; // CREATE: a new table has no cached reads
   if (/^(ALTER|DROP|RENAME|TRUNCATE)/.test(head)) return [ALL];
   if (!affected) return null;
-  const tables = tablesIn(sql, WRITE_RE).filter((t) => t !== "cache_versions");
+  const tables = tablesIn(sql, WRITE_RE).filter((t) => !UNCACHED.has(t));
+  if (!tables.length && tablesIn(sql, WRITE_RE).length) return null; // only bookkeeping tables changed
   return tables.length ? tables : [ALL];
 }
 
@@ -89,20 +98,43 @@ export function writtenTables(sql, affected) {
 let cacheSuspended = false; // a version bump is pending (see above)
 let pendingBump = new Set();
 let bumpTimer = null;
+let retrying = false; // the 2 s timer below tries once per tick
+
+// Versions read recently (name -> { v, at }), reused for VERSION_REUSE_MS.
+const recentVersions = new Map();
+function forgetVersions(names) {
+  if (names.includes(ALL)) recentVersions.clear();
+  else for (const n of names) recentVersions.delete(n);
+}
+async function readVersions(deps) {
+  const now = Date.now();
+  const fresh = deps.every((d) => now - (recentVersions.get(d)?.at ?? 0) < VERSION_REUSE_MS);
+  if (!fresh) {
+    const got = await store.read(deps);
+    for (const d of deps) recentVersions.set(d, { v: got.get(d) ?? 0, at: now });
+    if (recentVersions.size > 500) recentVersions.clear(); // tables are few; just a guard
+  }
+  return deps.map((d) => recentVersions.get(d)?.v ?? 0);
+}
 
 /** Mark tables as changed (after the change is committed). */
 export async function bumpTables(tables) {
   if (!store || !tables?.length && !pendingBump.size) return;
   const all = [...new Set([...pendingBump, ...tables])];
-  try {
-    await store.bump(all);
-    pendingBump = new Set();
-    cacheSuspended = false;
-    missingUntil = 0;
-    return;
-  } catch (err) {
-    if (err?.errno === NO_TABLE) { storeFailed(err); pendingBump = new Set(); return; } // nothing cached here either
-    logError(`couldn't record a change: ${err.message}`);
+  forgetVersions(all);
+  for (const wait of retrying ? [0] : [0, 300, 1000]) {
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    try {
+      await store.bump(all);
+      pendingBump = new Set();
+      cacheSuspended = false;
+      missingUntil = 0;
+      forgetVersions(all);
+      return;
+    } catch (err) {
+      if (err?.errno === NO_TABLE) { storeFailed(err); pendingBump = new Set(); return; } // nothing cached here either
+      logError(`couldn't record a change: ${err.message}`);
+    }
   }
   // Couldn't record the change: don't serve cached data from this process until it lands.
   for (const t of all) pendingBump.add(t);
@@ -111,7 +143,8 @@ export async function bumpTables(tables) {
   if (!bumpTimer) {
     bumpTimer = setInterval(async () => {
       if (!pendingBump.size) { clearInterval(bumpTimer); bumpTimer = null; return; }
-      await bumpTables([]);
+      retrying = true;
+      try { await bumpTables([]); } finally { retrying = false; }
       if (!cacheSuspended) { clearInterval(bumpTimer); bumpTimer = null; }
     }, 2000);
     bumpTimer.unref?.();
@@ -127,6 +160,7 @@ const memory = new Map(); // key -> { v: number[], r, bytes, exp }
 let memoryBytes = 0;
 
 function forgetEverything() {
+  recentVersions.clear();
   memory.clear();
   memoryBytes = 0;
 }
@@ -180,8 +214,7 @@ export async function cached(key, tables, load, opts = {}) {
 
   let versions;
   try {
-    const got = await store.read(deps);
-    versions = deps.map((t) => got.get(t) ?? 0);
+    versions = await readVersions(deps);
   } catch (err) {
     storeFailed(err);
     cacheCounters.mysql++;

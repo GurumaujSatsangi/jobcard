@@ -1,13 +1,13 @@
 import { Router } from "express";
 import multer from "multer";
-import rateLimit from "express-rate-limit";
+import { limiter } from "../rate-limit.js";
 import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { query, cachedQuery, withTransaction } from "../db.js";
 import { techNamesSql, visibleToTechSql } from "../assignments.js";
 import { loginActivityRouter } from "./login-activity.js";
-import { IMAGE_MIME, checkReceiptPhoto, compressImage } from "../image-pipeline.js";
+import { IMAGE_MIME, checkReceiptPhoto, compressReceipt } from "../image-pipeline.js";
 import { STATUS, PS_STATUS, sectionLabel, normalizeCrewSerial, arnFromParam, arnPath } from "../constants.js";
 import {
   PASSCODE_LENGTH,
@@ -48,19 +48,28 @@ router.use(sameOriginOnly);
 
 const title = "Technician Login";
 
-const loginLimiter = rateLimit({
+// Wrong passcodes. A passcode has no account name to lock, so besides the
+// limit per connection (10 in 15 minutes) there is one for everyone together:
+// after 200 wrong passcodes in a day technician sign-in pauses until the day
+// is over (technicians already signed in stay signed in). Someone guessing
+// from many addresses would need years to find a passcode. Only failed
+// attempts count; the counts are shared and survive restarts (rate-limit.js).
+const lockedOut = (message) => (req, res) => {
+  technicianAuth.record(req, "LOCKED", null);
+  res.status(429).render("technician/login", { title, error: message });
+};
+const loginLimiter = limiter("tech-login-ip", {
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  handler: (req, res) => {
-    technicianAuth.record(req, "LOCKED", null);
-    res.status(429).render("technician/login", {
-      title,
-      error: "Too many wrong attempts. Please wait 15 minutes and try again.",
-    });
-  },
+  handler: lockedOut("Too many wrong attempts. Please wait 15 minutes and try again."),
+});
+const everyoneLimiter = limiter("tech-login-all", {
+  windowMs: 24 * 3600 * 1000,
+  limit: 200,
+  skipSuccessfulRequests: true,
+  keyGenerator: () => "all",
+  handler: lockedOut("Technician sign-in is paused for security after too many wrong passcodes. Please contact the Workshop admin."),
 });
 
 router.get("/login", async (req, res, next) => {
@@ -72,7 +81,7 @@ router.get("/login", async (req, res, next) => {
   }
 });
 
-router.post("/login", loginLimiter, async (req, res, next) => {
+router.post("/login", loginLimiter, everyoneLimiter, async (req, res, next) => {
   try {
     const passcode = String(req.body.passcode ?? "").trim();
     const tech = await verifyPasscode(passcode);
@@ -231,6 +240,7 @@ function takeFlash(req, res) {
 }
 
 const ERRORS = {
+  busy: "Too many receipt uploads in a short time. Please wait 15 minutes and try again.",
   nofile: "Please take a photo of the signed receipt.",
   notfound: "This job is not assigned to you, or it is already closed.",
   upload: "The photo could not be uploaded. Please take it again (JPG or PNG photo).",
@@ -257,8 +267,23 @@ router.get("/", requireTechnician, async (req, res, next) => {
   }
 });
 
+// Reading a receipt photo takes a lot of the server's time, so each
+// technician may upload at most 20 in 15 minutes (plenty for real use).
+const receiptLimiter = limiter("receipt", {
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  keyGenerator: (req) => `technician-${req.technician.id}`,
+  handler: (_req, res) => fail(res, "busy"),
+});
+
+// Open job card of this technician (or their child technicians)? Checked
+// before the photo is read, and again (locked) when the job is closed.
+const OPEN_JOB_SQL = (lock) => `SELECT jc.id FROM job_cards jc
+  WHERE jc.arn = ? AND ${visibleToTechSql("jc")} AND jc.section = ? AND jc.status <> ? AND jc.assigned_at IS NOT NULL${lock ? " FOR UPDATE" : ""}`;
+const openJobArgs = (arn, t) => [arn, t.id, t.id, t.section, STATUS.CLOSED];
+
 // Upload the signed receipt; this closes the job card.
-router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
+router.post("/job-cards/:arn/receipt", requireTechnician, receiptLimiter, (req, res, next) => {
   receiptUpload(req, res, async (uploadErr) => {
     const arn = arnFromParam(req.params.arn);
     let file = req.file;
@@ -268,19 +293,16 @@ router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
     if (!file) return fail(res, "nofile");
 
     try {
+      const { rows: [own] } = await query(OPEN_JOB_SQL(false), openJobArgs(arn, req.technician));
+      if (!own) { await discard(); return fail(res, "notfound"); }
       // Is the photo usable, and is it the receipt of this ARN?
       const problem = await checkReceiptPhoto(file.path, { arn });
       if (problem) { await discard(); return fail(res, "photo", problem); }
-      file = await compressImage(file);
+      file = await compressReceipt(file);
 
       const closed = await withTransaction(async (tx) => {
         // Lock the job card, and only if it is this technician's open job.
-        const { rows } = await tx.query(
-          `SELECT jc.id FROM job_cards jc
-            WHERE jc.arn = ? AND ${visibleToTechSql("jc")} AND jc.section = ? AND jc.status <> ? AND jc.assigned_at IS NOT NULL
-            FOR UPDATE`,
-          [arn, req.technician.id, req.technician.id, req.technician.section, STATUS.CLOSED],
-        );
+        const { rows } = await tx.query(OPEN_JOB_SQL(true), openJobArgs(arn, req.technician));
         if (!rows[0]) return false;
         await tx.query(
           "UPDATE job_cards SET status = ?, closed_at = UTC_TIMESTAMP(3), updated_at = UTC_TIMESTAMP(3) WHERE id = ?",
@@ -307,7 +329,7 @@ router.post("/job-cards/:arn/receipt", requireTechnician, (req, res, next) => {
 });
 
 // Upload the signed receipt for a preventive service; this closes it.
-router.post("/preventive-services/:ref/receipt", requireTechnician, (req, res, next) => {
+router.post("/preventive-services/:ref/receipt", requireTechnician, receiptLimiter, (req, res, next) => {
   receiptUpload(req, res, async (uploadErr) => {
     const ref = arnFromParam(req.params.ref);
     let file = req.file;
@@ -317,11 +339,16 @@ router.post("/preventive-services/:ref/receipt", requireTechnician, (req, res, n
     if (!file) return fail(res, "nofile");
 
     try {
+      const { rows: [own] } = await query(
+        `SELECT id FROM preventive_services ps WHERE ps.ref = ? AND ${OWN_PS_SQL} AND ps.status = ?`,
+        [ref, req.technician.id, req.technician.id, PS_STATUS.ASSIGNED],
+      );
+      if (!own) { await discard(); return fail(res, "notfound"); }
       // Preventive service receipts have no printed reference yet, so only the
       // photo quality is checked here (not the reference number).
       const problem = await checkReceiptPhoto(file.path, { arn: ref, checkArn: false });
       if (problem) { await discard(); return fail(res, "photo", problem); }
-      file = await compressImage(file);
+      file = await compressReceipt(file);
 
       const { rowCount } = await query(
         `UPDATE preventive_services

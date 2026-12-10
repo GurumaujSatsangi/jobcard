@@ -44,17 +44,33 @@ const html = (v) => String(v ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<
 
 class TelegramError extends Error {}
 
+// Last success and failure talking to Telegram (shown by /healthz).
+export const telegramHealth = { lastOkAt: null, lastErrorAt: null, lastError: null };
+
 async function tg(method, params = {}, { timeoutMs = 15000 } = {}) {
-  const res = await fetch(`${apiBase()}/bot${token()}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!data.ok) throw Object.assign(new TelegramError(data.description || `Telegram ${method} failed (${res.status})`), { code: data.error_code });
-  return data.result;
+  try {
+    const res = await fetch(`${apiBase()}/bot${token()}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) {
+      throw Object.assign(new TelegramError(data.description || `Telegram ${method} failed (${res.status})`), {
+        code: data.error_code,
+        retryAfter: Number(data.parameters?.retry_after) || 0, // 429: seconds to wait
+      });
+    }
+    telegramHealth.lastOkAt = new Date().toISOString();
+    return data.result;
+  } catch (err) {
+    if (err.code !== 409) Object.assign(telegramHealth, { lastErrorAt: new Date().toISOString(), lastError: err.message });
+    throw err;
+  }
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let botUsername = null;
 async function getBotUsername() {
@@ -62,11 +78,22 @@ async function getBotUsername() {
   return botUsername;
 }
 
-// The bot's @username for links and instructions (falls back to the known name).
+// The bot's @username for links and instructions. Never waits for Telegram
+// (the admin dashboard uses it): until the name has been fetched once, the
+// known name is used and the fetch runs in the background; after a failed
+// fetch the next try is 10 minutes later.
 export const DEFAULT_BOT_USERNAME = "IACS_Job_Card_Alerts_Bot";
+let usernameRetryAt = 0;
+let usernameFetch = null;
 export async function botUsernameForLinks() {
   if (!telegramConfigured()) return DEFAULT_BOT_USERNAME;
-  try { return await getBotUsername(); } catch { return botUsername ?? DEFAULT_BOT_USERNAME; }
+  if (botUsername) return botUsername;
+  if (!usernameFetch && Date.now() >= usernameRetryAt) {
+    usernameFetch = getBotUsername()
+      .catch(() => { usernameRetryAt = Date.now() + 10 * 60_000; })
+      .finally(() => { usernameFetch = null; });
+  }
+  return DEFAULT_BOT_USERNAME;
 }
 
 // ---------- reading updates ----------
@@ -185,7 +212,10 @@ export async function syncForCron(seconds = 50) {
   for (;;) {
     const left = Math.floor((end - Date.now()) / 1000);
     if (left <= 1) break;
-    handled += await syncUpdates(Math.min(25, left - 1));
+    const started = Date.now();
+    const n = await syncUpdates(Math.min(25, left - 1));
+    handled += n;
+    if (!n && Date.now() - started < 2000) await sleep(3000); // answered at once (e.g. a relay): don't spin
   }
   // Confirm the last batch (and handle anything that arrived at the very end).
   for (let n = await syncUpdates(0); n > 0; n = await syncUpdates(0)) handled += n;
@@ -223,13 +253,18 @@ export async function startTelegram() {
   let lastError = "";
   for (;;) {
     try {
-      await syncUpdates(25);
+      const started = Date.now();
+      const n = await syncUpdates(25);
       lastError = "";
+      // Long polling normally waits up to 25 s for a message. If Telegram (or
+      // a relay that ignores the wait) answers at once with nothing, pause, so
+      // the loop never fires requests back to back.
+      if (!n && Date.now() - started < 2000) await sleep(3000);
     } catch (err) {
       // 409: the cron script (or another portal process) is reading right now. Back off quietly.
       if (err.code !== 409 && err.message !== lastError) console.error("Telegram polling:", err.message);
       lastError = err.message;
-      await new Promise((r) => setTimeout(r, err.code === 409 ? 20000 : 10000));
+      await sleep(err.retryAfter ? err.retryAfter * 1000 : err.code === 409 ? 20000 : 10000);
     }
   }
 }
@@ -251,7 +286,7 @@ export async function findTelegramUser(mobile) {
     if (mode !== "webhook" && !syncing) await syncUpdates(0).catch(() => {});
     const { rows: [link] } = await query("SELECT telegram_user_id FROM telegram_contacts WHERE mobile = ?", [mobile]);
     if (link) return { ok: true, telegramUserId: Number(link.telegram_user_id) };
-    const bot = await getBotUsername();
+    const bot = await botUsernameForLinks();
     return {
       ok: false,
       reason: "NOT_SHARED",
