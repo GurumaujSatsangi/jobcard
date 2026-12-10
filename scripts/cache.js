@@ -1,32 +1,32 @@
-// Redis cache tools.
+// Query cache tools (the cache itself lives in each portal process's memory;
+// its version numbers are in the cache_versions table).
 //
-//   node scripts/cache.js status   connection, keys and memory used in Redis
-//   node scripts/cache.js flush    make every cached copy stale (run after
-//                                  editing data outside the portal, e.g. in phpMyAdmin)
+//   node scripts/cache.js status   whether the cache can work on this database
+//   node scripts/cache.js flush    make every cached copy stale in every portal
+//                                  process (run after editing data outside the
+//                                  portal, e.g. in phpMyAdmin)
 //
-// Signed-in users stay signed in after a flush (sessions are re-read from MySQL).
+// Signed-in users stay signed in after a flush (sessions are always read from MySQL).
 import "dotenv/config";
-import { redisConfigured, flushCache, cacheStats, tryRedis, closeRedis } from "../src/cache.js";
+import { query, pool } from "../src/db.js";
+import { cacheEnabled, flushCache } from "../src/cache.js";
 
 const cmd = process.argv[2] ?? "status";
-if (!redisConfigured()) {
-  console.log("REDIS_URL is not set in .env: the portal reads MySQL directly (no cache).");
-  process.exit(0);
+try {
+  if (cmd === "flush") {
+    await flushCache();
+    console.log("Done: every cached copy will be read again from MySQL on its next use.");
+  } else if (cmd === "status") {
+    const { rows } = await query("SELECT COUNT(*) AS n, COALESCE(SUM(version), 0) AS changes FROM cache_versions");
+    console.log(cacheEnabled()
+      ? `Cache on. ${rows[0].n} tables tracked, ${rows[0].changes} changes recorded.`
+      : "Cache off (CACHE_ENABLED=false): every read goes to MySQL.");
+  } else {
+    console.log("Usage: node scripts/cache.js status | flush");
+  }
+} catch (err) {
+  if (err.errno === 1146) console.error("The cache_versions table doesn't exist yet: run `npm run migrate` (or start the portal) first.");
+  else throw err;
+} finally {
+  await pool.end();
 }
-const pong = await tryRedis((c) => c.ping());
-if (pong !== "PONG") {
-  console.error("Can't reach Redis. Check REDIS_URL, and that the server can connect to its host and port.");
-  process.exit(1);
-}
-if (cmd === "flush") {
-  await flushCache();
-  console.log("Done: every cached copy will be read again from MySQL on its next use.");
-} else if (cmd === "status") {
-  const t = performance.now();
-  await tryRedis((c) => c.ping());
-  const s = await cacheStats();
-  console.log(`Redis reachable (round trip ${(performance.now() - t).toFixed(1)} ms). Keys: ${s.redis?.keys ?? "?"}, memory used: ${s.redis?.used ?? "?"}.`);
-} else {
-  console.log("Usage: node scripts/cache.js status | flush");
-}
-await closeRedis();

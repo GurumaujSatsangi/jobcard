@@ -1,5 +1,5 @@
 // Latency report: how long each portal service takes to load its data
-// straight from MySQL ("before caching") and through the Redis cache ("after
+// straight from MySQL ("before caching") and through the memory cache ("after
 // caching"), as a PDF.
 //
 //   node scripts/benchmark.js [output.pdf] [--runs=20]
@@ -8,15 +8,15 @@
 // is on the same machine, so its round trip is much shorter than from a PC.
 //
 // Read-only: it only runs the SELECTs the portal runs (with sample ARNs, CREW
-// numbers, etc. taken from the database). It uses its own Redis key prefix,
-// so it never touches the portal's live cache, and removes its keys at the end.
+// numbers, etc. taken from the database). Its cache is in its own memory; the
+// only write is raising the "_all" cache version to measure the refill case,
+// which makes the running portal re-read its cached data once.
 import "dotenv/config";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import PDFDocument from "pdfkit";
 
-process.env.REDIS_PREFIX = "jcbench:"; // before cache.js is loaded
 const { query, cachedQuery, pool } = await import("../src/db.js");
 const cache = await import("../src/cache.js");
 const { techniciansOfJob } = await import("../src/assignments.js");
@@ -28,10 +28,6 @@ const args = process.argv.slice(2);
 const RUNS = Math.max(5, Math.min(200, Number(args.find((a) => a.startsWith("--runs="))?.slice(7)) || 20));
 const OUT = path.resolve(args.find((a) => !a.startsWith("--")) ?? "exports/cache-latency-report.pdf");
 
-if (!cache.redisConfigured()) {
-  console.error("REDIS_URL is not set in .env: nothing to compare.");
-  process.exit(1);
-}
 
 // ---------- sample values from the database ----------
 
@@ -42,7 +38,6 @@ const sample = {
   job: await one("SELECT id, arn, email, section FROM job_cards ORDER BY id DESC LIMIT 1"),
   tech: await one("SELECT id, section FROM technician_accounts WHERE active = 1 AND passcode_hash IS NOT NULL ORDER BY id LIMIT 1"),
   item: (await one("SELECT id AS v FROM inventory_items ORDER BY id LIMIT 1")).v,
-  adminSid: (await one("SELECT id AS v FROM admin_sessions ORDER BY last_used_at DESC LIMIT 1")).v,
 };
 
 // ---------- the services (same SQL as the routes) ----------
@@ -79,16 +74,6 @@ const services = [
     run: async (q) => {
       await q("SELECT section, COUNT(*) AS n FROM job_cards GROUP BY section");
       await q("SELECT COUNT(*) AS n FROM preventive_services");
-    },
-  },
-  {
-    group: "Sign-in", name: "Sign-in session check", where: "Every signed-in page and API call",
-    run: (q, mode) => {
-      const sql = `SELECT s.*, a.id AS account_id, a.active AS account_active, a.name, a.email, a.contact_number, a.department
-         FROM admin_sessions s JOIN admin_accounts a ON a.id = s.admin_id WHERE s.id = ?`;
-      if (mode === "before") return q(sql, [sample.adminSid]);
-      return cache.cached(cache.redisKey("sess", "admin", sample.adminSid), ["admin_sessions", "admin_accounts"],
-        async () => (await query(sql, [sample.adminSid])).rows[0] ?? null, { force: true, ttl: 900 });
     },
   },
   {
@@ -225,13 +210,12 @@ async function ping(fn) {
 
 console.log(`Measuring ${services.length} services, ${RUNS} runs each...`);
 await query("SELECT 1");
-await cache.tryRedis((c) => c.ping());
 const env = {
   host: os.hostname(),
   when: new Date(),
   runs: RUNS,
   mysqlPing: await ping(() => query("SELECT 1")),
-  redisPing: await ping(() => cache.tryRedis((c) => c.ping())),
+  versionPing: await ping(() => query("SELECT name, version FROM cache_versions WHERE name IN (?)", [["_all", "job_cards"]])),
   rows: Object.fromEntries(await Promise.all(["ac_units", "job_cards", "preventive_services", "inventory_items", "technician_accounts", "store_memos"]
     .map(async (t) => [t, Number((await one(`SELECT COUNT(*) AS v FROM ${t}`)).v)]))),
 };
@@ -245,22 +229,13 @@ for (const s of services) {
   // After, first visit after any change: the cache has to be refilled.
   process.env.CACHE_ENABLED = "true";
   const miss = await time(() => s.run(viaCache, "after"), () => cache.flushCache());
-  // After, first visit after the portal (re)started: answered from the shared Redis copy.
-  await s.run(viaCache, "after");
-  const shared = await time(() => s.run(viaCache, "after"), () => cache.clearMemory());
-  // After, normal visits: answered from this process's memory (versions kept current through Redis).
+  // After, normal visits: answered from this process's memory (after a version check in MySQL).
   await s.run(viaCache, "after");
   const after = await time(() => s.run(viaCache, "after"));
-  results.push({ ...s, run: undefined, before, after, shared, miss });
-  console.log(`${s.name.padEnd(48)} before ${before.median.toFixed(2).padStart(8)} ms   after ${after.median.toFixed(3).padStart(7)} ms   restart ${shared.median.toFixed(1).padStart(6)} ms   change ${miss.median.toFixed(1).padStart(6)} ms`);
+  results.push({ ...s, run: undefined, before, after, miss });
+  console.log(`${s.name.padEnd(48)} before ${before.median.toFixed(2).padStart(8)} ms   after ${after.median.toFixed(3).padStart(7)} ms   change ${miss.median.toFixed(1).padStart(6)} ms`);
 }
 
-// Clean up this script's keys.
-await cache.tryRedis(async (c) => {
-  const keys = [];
-  for await (const batch of c.scanIterator({ MATCH: "jcbench:*", COUNT: 500 })) keys.push(...[].concat(batch));
-  for (let i = 0; i < keys.length; i += 500) await c.del(keys.slice(i, i + 500));
-});
 await pool.end();
 
 fs.mkdirSync(path.dirname(OUT), { recursive: true });
@@ -273,7 +248,7 @@ console.log(`\nReport: ${OUT}`);
 function writePdf(file, env, results) {
   const M = 42;
   const doc = new PDFDocument({ size: "A4", margins: { top: M, bottom: 50, left: M, right: M }, bufferPages: true,
-    info: { Title: "Portal latency: before and after Redis caching", Author: "IACS Workshop Online Job Card Portal" } });
+    info: { Title: "Portal latency: before and after caching", Author: "IACS Workshop Online Job Card Portal" } });
   const W = doc.page.width - M * 2;
   const INK = "#111827", MUTED = "#6b7280", LINE = "#d1d5db", HEAD = "#1f3a5f", ZEBRA = "#f3f4f6", GOOD = "#166534", BAD = "#b91c1c";
   const ms = (v) => (v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
@@ -282,7 +257,7 @@ function writePdf(file, env, results) {
   // Title
   const logo = path.resolve("public", "img", "logo-bw.png");
   if (fs.existsSync(logo)) doc.image(logo, M, M - 4, { height: 34 });
-  doc.fillColor(INK).font("Helvetica-Bold").fontSize(17).text("Portal latency: before and after Redis caching", M + (fs.existsSync(logo) ? 44 : 0), M);
+  doc.fillColor(INK).font("Helvetica-Bold").fontSize(17).text("Portal latency: before and after caching", M + (fs.existsSync(logo) ? 44 : 0), M);
   doc.font("Helvetica").fontSize(9.5).fillColor(MUTED).text(`IACS Online Job Card Portal  ·  measured ${when} (IST) on ${env.host}`);
   doc.moveDown(1.2);
 
@@ -306,25 +281,23 @@ function writePdf(file, env, results) {
   doc.font("Helvetica").fontSize(9).fillColor(INK).text(
     `Each service ran the same database reads the portal runs for that screen, ${env.runs} times in a row; the table shows the median ` +
     "(typical) time and the 95th percentile (slow case) in milliseconds. Before: the cache switched off, every read goes to MySQL. " +
-    "After: the normal case, answered from the portal's memory with no network trip (Redis keeps every copy current). After a " +
-    "restart: the first visit after the portal was started again (cPanel stops it when idle), answered from the shared copy in " +
-    "Redis. After a change: the first visit after the data it shows changed (new job card, edit, assignment...), read from MySQL " +
-    "again and saved in the cache. Times cover loading the data, not the browser drawing the page.", { width: W, lineGap: 1.5 });
+    "After: the normal case, answered from the portal's memory after one small version check in MySQL. After a change: the " +
+    "first visit after the data it shows changed (new job card, edit, assignment...), or after the portal was restarted, read " +
+    "from MySQL again and saved in the cache. Times cover loading the data, not the browser drawing the page.", { width: W, lineGap: 1.5 });
   doc.moveDown(0.6);
-  doc.text(`Round trip from this machine: MySQL ${ms(env.mysqlPing)} ms, Redis ${ms(env.redisPing)} ms.  Rows: ` +
+  doc.text(`Round trip from this machine: MySQL ${ms(env.mysqlPing)} ms, cache version check ${ms(env.versionPing)} ms.  Rows: ` +
     Object.entries(env.rows).map(([t, n]) => `${t} ${n}`).join(", ") + ".", { width: W, lineGap: 1.5 });
   doc.moveDown(1);
 
   // Table
   const cols = [
-    { label: "Service", w: 0.32 },
+    { label: "Service", w: 0.37 },
     { label: "Before\nmedian", w: 0.095, num: true },
     { label: "After\nmedian", w: 0.095, num: true },
     { label: "Speed-up", w: 0.11, num: true },
     { label: "Before\np95", w: 0.085, num: true },
     { label: "After\np95", w: 0.085, num: true },
-    { label: "After a\nrestart", w: 0.1, num: true },
-    { label: "After a\nchange", w: 0.11, num: true },
+    { label: "After a\nchange / restart", w: 0.16, num: true },
   ].map((c) => ({ ...c, w: c.w * W }));
   const header = () => {
     const y = doc.y;
@@ -352,7 +325,7 @@ function writePdf(file, env, results) {
     const factor = r.before.median / Math.max(r.after.median, 0.001);
     const pct = factor >= 1 ? 1 : -1;
     const change = factor >= 1 ? `${Math.round(factor).toLocaleString("en-IN")}×` : `${factor.toFixed(2)}× (slower)`;
-    const cells = [null, ms(r.before.median), ms(r.after.median), change, ms(r.before.p95), ms(r.after.p95), ms(r.shared.median), ms(r.miss.median)];
+    const cells = [null, ms(r.before.median), ms(r.after.median), change, ms(r.before.p95), ms(r.after.p95), ms(r.miss.median)];
     let x = M;
     cols.forEach((c, i) => {
       if (i === 0) {
@@ -406,10 +379,10 @@ function writePdf(file, env, results) {
   doc.fillColor(INK).font("Helvetica-Bold").fontSize(11).text("What the cache does", M);
   doc.font("Helvetica").fontSize(9).fillColor(INK);
   const bullets = [
-    "MySQL stays the master copy. Redis keeps encrypted copies of query results and of login sessions, shared by every portal process and kept while the portal is asleep; each portal process also keeps the copies it uses in memory. If Redis is unreachable the portal reads MySQL directly and keeps working.",
-    "No stale data: every table has a version number in Redis. Any insert, update or delete made by the portal, the vacation link, the Telegram cron job or the import scripts raises the version of the tables it changed right after it is saved (before the page answers), and announces it to every portal process, which drop their copies at once. A copy is only used while the versions it was read under are current. Entries also expire after 10 minutes as a safety net for edits made outside the portal (e.g. phpMyAdmin; run node scripts/cache.js flush after such an edit).",
-    "Sign-in sessions are checked from the cache on every signed-in request instead of a MySQL join; signing out, being signed out remotely or a deactivated account takes effect immediately. MySQL keeps the durable record, so a Redis restart signs nobody out.",
-    "Database load: with the cache filled, the screens above make no MySQL query at all until their data changes. The 'After a restart' column depends on the round trip to Redis (shown above); the 'After a change' column is about the same as before caching: the data is read from MySQL once and cached again.",
+    "MySQL stays the master copy. Each portal process keeps copies of query results in its own memory. Nothing outside the server is used.",
+    "No stale data: every table has a version number in MySQL (cache_versions). Any insert, update or delete made by the portal, the vacation link, the Telegram cron job or the import scripts raises the version of the tables it changed right after it is saved (before the page answers). A copy is only used while the versions it was read under are current, and the versions are checked on every use. Entries also expire after 10 minutes as a safety net for edits made outside the portal (e.g. phpMyAdmin; run node scripts/cache.js flush after such an edit).",
+    "Sign-in sessions are always read from MySQL, so signing out, being signed out remotely or a deactivated account takes effect immediately.",
+    "Database load: with the cache filled, the screens above make only the small version check until their data changes. The 'After a change / restart' column is about the same as before caching: the data is read from MySQL once and cached again.",
   ];
   for (const b of bullets) { doc.text(`•  ${b}`, { width: W, indent: 0, lineGap: 1.5 }); doc.moveDown(0.35); }
 

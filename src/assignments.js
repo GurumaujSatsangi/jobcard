@@ -16,7 +16,7 @@ export const visibleToTechSql = (alias = "jc") =>
             WHERE jv.job_card_id = ${alias}.id AND (tv.id = ? OR tv.parent_id = ?))`;
 
 // The technicians of one job card, in assignment order.
-// Outside a transaction the result may come from the Redis cache.
+// Outside a transaction the result may come from the memory cache.
 export async function techniciansOfJob(jobCardId, q = cachedQuery) {
   const { rows } = await q(
     `SELECT t.id, t.name, t.mobile, t.phone, t.role, t.parent_id, t.telegram_user_id

@@ -27,8 +27,9 @@ export async function techniciansFor(section) {
 }
 
 // Assign one or more technicians (body.technicianIds; technicianId also
-// accepted). A child technician brings its parent along.
-export async function assignTechnicians(arn, body) {
+// accepted). A child technician brings its parent along. `log(tx, change)`
+// records the change in the log book, inside the same transaction.
+export async function assignTechnicians(arn, body, { log } = {}) {
   const raw = Array.isArray(body?.technicianIds) ? body.technicianIds : [body?.technicianId];
   const wanted = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 20);
   if (!wanted.length) throw httpError(400, "Choose at least one technician.");
@@ -85,8 +86,9 @@ export async function assignTechnicians(arn, body) {
     );
     const removedIds = [...beforeIds].filter((id) => !nowIds.has(id));
     const { rows: removed } = removedIds.length
-      ? await tx.query(`SELECT telegram_user_id FROM technician_accounts WHERE id IN (${removedIds.map(() => "?").join(",")})`, removedIds)
+      ? await tx.query(`SELECT name, telegram_user_id FROM technician_accounts WHERE id IN (${removedIds.map(() => "?").join(",")})`, removedIds)
       : { rows: [] };
+    if (log) await log(tx, { jc, techs, added: techs.filter((t) => !beforeIds.has(t.id)), removed, status: nextStatus });
     return {
       result: { status: nextStatus, technicians: techs.map((t) => t.name) },
       jc, techs, added: techs.filter((t) => !beforeIds.has(t.id)), removed,
@@ -129,7 +131,7 @@ export async function assignTechnicians(arn, body) {
 // Reject a job card (duplicate, wrong section, or on the indentor's request).
 // Assigned technicians are taken off it (and told on Telegram) and the
 // indentor gets an email with the reason and the admin's remarks.
-export async function rejectJobCard(arn, body, byName) {
+export async function rejectJobCard(arn, body, byName, { log } = {}) {
   const reasonKey = text(body?.reason, 32);
   const remarks = text(body?.remarks, 2001);
   if (!REJECTION_REASONS[reasonKey]) {
@@ -163,6 +165,7 @@ export async function rejectJobCard(arn, body, byName) {
         WHERE id = ?`,
       [STATUS.REJECTED, reasonKey, remarks || null, String(byName).slice(0, 255), jc.id],
     );
+    if (log) await log(tx, { jc, reason: REJECTION_REASONS[reasonKey], remarks, previousStatus: jc.status });
     return { jc, removed };
   });
   for (const r of removed) if (r.telegram_user_id) await sendTechnicianAlert(r.telegram_user_id, jobRemovedText(jc.arn));

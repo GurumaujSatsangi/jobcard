@@ -21,6 +21,7 @@
     "bootstrap": "^6.0.0-alpha.1",
     "bootstrap-icons": "^1.13.2",
     "bwip-js": "4.11.4",
+    "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
     "csv-parse": "^7.0.3",
     "dotenv": "^18.0.10",
@@ -35,7 +36,6 @@
     "nodemailer": "10.6.0",
     "pdfkit": "^0.21.0",
     "qrcode": "^1.5.4",
-    "redis": "6.4.0",
     "sharp": "0.35.5",
     "tesseract.js": "7.0.0"
   },

@@ -151,7 +151,7 @@ router.get("/ac/:crew", async (req, res, next) => {
   }
 });
 
-// Counts for the home page charts (all time). Served from the Redis cache
+// Counts for the home page charts (all time). Served from the memory cache
 // until a job card or preventive service is added or removed.
 router.get("/stats", async (_req, res, next) => {
   try {

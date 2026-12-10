@@ -658,3 +658,12 @@
 .la-summary:empty { display: none; }
 .la-table td { font-size: 14px; }
 .la-table tr.la-bad td:first-child { box-shadow: inset 3px 0 0 light-dark(#d93025, #ff8a80); }
+/* Log book */
+.lb-filters { flex-wrap: wrap; align-items: center; }
+.lb-date { display: inline-flex; align-items: center; gap: .4rem; font-size: 14px; color: var(--muted, inherit); }
+.lb-date input { width: auto; }
+.lb-table td { font-size: 14px; vertical-align: top; }
+.lb-details { margin-top: .4rem; font-size: 13px; }
+.lb-details summary { cursor: pointer; color: var(--link, inherit); }
+.lb-changes { margin-top: .35rem; border-collapse: collapse; width: 100%; }
+.lb-changes th, .lb-changes td { border: 1px solid var(--line); padding: .25rem .5rem; text-align: left; vertical-align: top; word-break: break-word; }

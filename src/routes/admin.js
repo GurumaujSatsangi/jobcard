@@ -26,6 +26,8 @@ import { sendVacationLink } from "../mailer.js";
 import { techniciansFor, assignTechnicians, rejectJobCard } from "../job-actions.js";
 import { newToken, vacationLink, vacationState, dayString, fmtDayLong, todayIst } from "../vacation.js";
 import { techNamesSql, techniciansOfJob, techContact } from "../assignments.js";
+import { logActivity, changesBetween, memoLog, assignLog, rejectLog, ACTIONS, ROLE_LABELS } from "../activity-log.js";
+import { describeDevice } from "../login-history.js";
 import crypto from "node:crypto";
 import { passcodeLookup, hashPasscode } from "../auth/technician-auth.js";
 import {
@@ -75,7 +77,7 @@ const loginLimiter = rateLimit({
 
 router.get("/login", asyncRoute(async (req, res) => {
   if (await getAdmin(req, res)) return res.redirect("/admin");
-  res.render("admin/login", { title, error: null, email: "" });
+  res.render("admin/login", { title, error: adminAuth.endedNotice(req, res), email: "" });
 }));
 
 router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
@@ -266,13 +268,22 @@ router.post("/api/technicians", asyncRoute(async (req, res) => {
   const parent = t.role === "PARENT";
   const telegramUserId = parent ? await requireTelegram(t.mobile) : await optionalTelegram(t.mobile);
   const code = parent ? await uniquePasscode() : null;
-  const { insertId } = await query(
-    `INSERT INTO technician_accounts
-       (name, staff_type, amc_name, mobile, telegram_user_id, phone, contact_display, section, role, parent_id, passcode_lookup, passcode_hash)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, section, t.role, t.parentId,
-      code ? passcodeLookup(code) : null, code ? await hashPasscode(code) : null],
-  ).catch((err) => { throw mobileClash(err, t.mobile); });
+  const codeHash = code ? await hashPasscode(code) : null;
+  const insertId = await withTransaction(async (tx) => {
+    const { insertId: id } = await tx.query(
+      `INSERT INTO technician_accounts
+         (name, staff_type, amc_name, mobile, telegram_user_id, phone, contact_display, section, role, parent_id, passcode_lookup, passcode_hash)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, section, t.role, t.parentId,
+        code ? passcodeLookup(code) : null, codeHash],
+    );
+    await logActivity(tx, req, {
+      action: "TECH_ADD", target: t.name,
+      summary: `Added ${t.role === "CHILD" ? "child technician" : "technician"} ${t.name} (${sectionLabel(section)}, ${t.staffType}${t.orgName ? `, ${t.orgName}` : ""}), mobile ${t.mobile}.`,
+      details: { technicianId: id, section, role: t.role, parentId: t.parentId, staffType: t.staffType, organisation: t.orgName || null, mobile: t.mobile, extension: t.extension || null },
+    });
+    return id;
+  }).catch((err) => { throw mobileClash(err, t.mobile); });
   const row = await findTechnician(insertId);
   // The passcode is also sent to the technician on Telegram.
   const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
@@ -309,13 +320,24 @@ router.put("/api/technicians/:id", asyncRoute(async (req, res) => {
   // Child -> parent: give a passcode (unless it already has one). Parent -> child: remove it and sign out.
   const code = parent && !current.passcode_hash ? await uniquePasscode() : null;
   const passcodeSql = code ? ", passcode_lookup = ?, passcode_hash = ?" : toChild ? ", passcode_lookup = NULL, passcode_hash = NULL" : "";
-  await query(
-    `UPDATE technician_accounts
-        SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, contact_display = ?, role = ?, parent_id = ? ${passcodeSql}
-      WHERE id = ?`,
-    [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, t.role, t.parentId,
-      ...(code ? [passcodeLookup(code), await hashPasscode(code)] : []), current.id],
-  ).catch((err) => { throw mobileClash(err, t.mobile); });
+  const codeHash = code ? await hashPasscode(code) : null;
+  await withTransaction(async (tx) => {
+    await tx.query(
+      `UPDATE technician_accounts
+          SET name = ?, staff_type = ?, amc_name = ?, mobile = ?, telegram_user_id = ?, phone = ?, contact_display = ?, role = ?, parent_id = ? ${passcodeSql}
+        WHERE id = ?`,
+      [t.name, t.staffType, t.orgName || null, t.mobile, telegramUserId, t.extension, t.contactShown, t.role, t.parentId,
+        ...(code ? [passcodeLookup(code), codeHash] : []), current.id],
+    );
+    const after = { name: t.name, staff_type: t.staffType, amc_name: t.orgName || null, mobile: t.mobile, phone: t.extension, contact_display: t.contactShown, role: t.role, parent_id: t.parentId };
+    const { changes, text: changed } = changesBetween(current, after, TECH_LABELS);
+    const extra = code ? " A passcode was given." : toChild ? " Its passcode was removed." : "";
+    await logActivity(tx, req, {
+      action: "TECH_EDIT", target: t.name,
+      summary: `Edited technician ${current.name}: ${changed || "no changes"}.${extra}`,
+      details: { technicianId: current.id, changes },
+    });
+  }).catch((err) => { throw mobileClash(err, t.mobile); });
   if (toChild) await revokeAllTechnician(current.id);
   const passcodeSent = code ? await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code)) : null;
   res.json({ technician: techJson(await findTechnician(current.id)), passcode: code, passcodeSent });
@@ -329,8 +351,16 @@ router.post("/api/technicians/:id/reset-passcode", asyncRoute(async (req, res) =
   const telegramUserId = t.role === "CHILD" ? await requireTelegram(t.mobile) : t.telegram_user_id;
   const first = !t.passcode_hash;
   const code = await uniquePasscode();
-  await query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ?, telegram_user_id = ? WHERE id = ?",
-    [passcodeLookup(code), await hashPasscode(code), telegramUserId, t.id]);
+  const codeHash = await hashPasscode(code);
+  await withTransaction(async (tx) => {
+    await tx.query("UPDATE technician_accounts SET passcode_lookup = ?, passcode_hash = ?, telegram_user_id = ? WHERE id = ?",
+      [passcodeLookup(code), codeHash, telegramUserId, t.id]);
+    await logActivity(tx, req, {
+      action: "TECH_PASSCODE", target: t.name,
+      summary: `${first ? "Gave" : "Reset"} the passcode of ${t.name}; it was sent on Telegram and the technician was signed out.`,
+      details: { technicianId: t.id },
+    });
+  });
   await revokeAllTechnician(t.id);
   const passcodeSent = await sendTechnicianAlert(telegramUserId, passcodeText(t.name, code, { reset: !first }));
   res.json({ passcode: code, passcodeSent });
@@ -342,7 +372,10 @@ router.post("/api/technicians/:id/reactivate", asyncRoute(async (req, res) => {
     const p = await findTechnician(t.parent_id);
     if (!p.active) throw httpError(409, `Reactivate the parent technician (${p.name}) first.`);
   }
-  await query("UPDATE technician_accounts SET active = 1 WHERE id = ?", [t.id]);
+  await withTransaction(async (tx) => {
+    await tx.query("UPDATE technician_accounts SET active = 1 WHERE id = ?", [t.id]);
+    await logActivity(tx, req, { action: "TECH_REACTIVATE", target: t.name, summary: `Reactivated technician ${t.name}.`, details: { technicianId: t.id } });
+  });
   res.json({ technician: techJson(await findTechnician(t.id)) });
 }));
 
@@ -366,10 +399,20 @@ router.delete("/api/technicians/:id", asyncRoute(async (req, res) => {
     );
     if (Number(use.jobs) || Number(use.services) || Number(use.archived) || Number(use.children)) {
       await tx.query("UPDATE technician_accounts SET active = 0 WHERE id = ?", [t.id]);
+      await logActivity(tx, req, {
+        action: "TECH_DEACTIVATE", target: t.name,
+        summary: `Deactivated technician ${t.name} (${sectionLabel(t.section)}); kept because of their job history.`,
+        details: { technicianId: t.id, jobs: Number(use.jobs), services: Number(use.services) + Number(use.archived) },
+      });
       return false;
     }
     await tx.query("DELETE FROM technician_sessions WHERE technician_id = ?", [t.id]);
     await tx.query("DELETE FROM technician_accounts WHERE id = ?", [t.id]);
+    await logActivity(tx, req, {
+      action: "TECH_DELETE", target: t.name,
+      summary: `Deleted technician ${t.name} (${sectionLabel(t.section)}, mobile ${t.mobile ?? "none"}).`,
+      details: { technicianId: t.id, section: t.section, role: t.role, mobile: t.mobile, staffType: t.staff_type },
+    });
     return true;
   }).catch((err) => {
     if (err.code === "ER_ROW_IS_REFERENCED_2") throw httpError(409, `${t.name} was just given work, so the account can't be deleted. Try again to deactivate it.`);
@@ -383,6 +426,11 @@ router.delete("/api/technicians/:id", asyncRoute(async (req, res) => {
   res.json({ deleted: true, message: `${t.name} was deleted.` });
 }));
 
+const TECH_LABELS = {
+  name: "Name", staff_type: "Staff type", amc_name: "AMC / agency", mobile: "Mobile", phone: "Extension",
+  contact_display: "Contact shown", role: "Role", parent_id: "Parent technician (id)",
+};
+
 const revokeAllTechnician = (id) =>
   query("UPDATE technician_sessions SET revoked_at = UTC_TIMESTAMP(3) WHERE technician_id = ? AND revoked_at IS NULL", [id]);
 
@@ -391,13 +439,17 @@ const revokeAllTechnician = (id) =>
 router.get("/api/memos", asyncRoute(async (_req, res) => res.json(await listMemos())));
 
 router.post("/api/memos", asyncRoute(async (req, res) => {
-  res.status(201).json(await createMemo(req.body, { addedBy: `${req.admin.name.slice(0, 247)} (Admin)` }));
+  res.status(201).json(await createMemo(req.body, { addedBy: `${req.admin.name.slice(0, 247)} (Admin)`, log: memoLog(req) }));
 }));
 
 // Admin only: start the next memo year (e.g. 2026-27 -> 2027-28); numbers restart at 0001.
 router.post("/api/memos/reset", asyncRoute(async (req, res) => {
   const fromYear = typeof req.body?.fromYear === "string" ? req.body.fromYear : undefined;
-  res.json(await resetMemoYear(fromYear));
+  res.json(await resetMemoYear(fromYear, {
+    log: (tx, y) => logActivity(tx, req, {
+      action: "MEMO_YEAR", target: y.to, summary: `Started the memo year ${y.to} (was ${y.from}); memo numbers restart at 0001.`, details: y,
+    }),
+  }));
 }));
 
 // ---------- inventory (same as the store's, plus "edit quantity") ----------
@@ -423,6 +475,11 @@ router.put("/api/inventory/items/:id/quantity", asyncRoute(async (req, res) => {
       "INSERT INTO inventory_adjustments (item_id, old_quantity, new_quantity, reason, admin_id, admin_name) VALUES (?,?,?,?,?,?)",
       [item.id, item.quantity, newQty, reason || null, req.admin.id, req.admin.name],
     );
+    await logActivity(tx, req, {
+      action: "ITEM_QTY", target: item.item_code,
+      summary: `Corrected the stock of ${item.item_code} ${item.item_name} from ${Number(item.quantity)} to ${Number(newQty)} ${item.unit}${reason ? ` (reason: ${reason})` : ""}.`,
+      details: { itemId: item.id, from: Number(item.quantity), to: Number(newQty), unit: item.unit, reason: reason || null },
+    });
     return { code: item.item_code, unit: item.unit, from: String(Number(item.quantity)), to: String(Number(newQty)) };
   });
   res.json({ ...out, message: `${out.code}: quantity changed from ${out.from} to ${out.to} ${out.unit}.` });
@@ -478,10 +535,18 @@ router.post("/api/vacations", asyncRoute(async (req, res) => {
   if (Object.keys(errors).length) throw Object.assign(httpError(400, Object.values(errors)[0]), { errors });
 
   const token = newToken();
-  const { insertId } = await query(
-    "INSERT INTO vacations (token, email, start_date, end_date, admin_id, created_by) VALUES (?,?,?,?,?,?)",
-    [token, email, startDate, endDate, req.admin.id, req.admin.name],
-  );
+  const insertId = await withTransaction(async (tx) => {
+    const { insertId: id } = await tx.query(
+      "INSERT INTO vacations (token, email, start_date, end_date, admin_id, created_by) VALUES (?,?,?,?,?,?)",
+      [token, email, startDate, endDate, req.admin.id, req.admin.name],
+    );
+    await logActivity(tx, req, {
+      action: "VAC_ON", target: email,
+      summary: `Turned on vacation mode: link for ${email} from ${fmtDayLong(startDate)} to ${fmtDayLong(endDate)}.`,
+      details: { vacationId: id, email, startDate, endDate },
+    });
+    return id;
+  });
   const emailStatus = await sendVacationLink({
     email, startDate: fmtDayLong(startDate), endDate: fmtDayLong(endDate), link: vacationLink(token, req),
   });
@@ -504,7 +569,12 @@ router.post("/api/vacations/:id/resend", asyncRoute(async (req, res) => {
   const emailStatus = await sendVacationLink({
     email: v.email, startDate: fmtDayLong(dayString(v.start_date)), endDate: fmtDayLong(dayString(v.end_date)), link: vacationLink(v.token, req),
   });
-  await query("UPDATE vacations SET email_status = ? WHERE id = ?", [emailStatus, v.id]);
+  await withTransaction(async (tx) => {
+    await tx.query("UPDATE vacations SET email_status = ? WHERE id = ?", [emailStatus, v.id]);
+    await logActivity(tx, req, {
+      action: "VAC_RESEND", target: v.email, summary: `Emailed the vacation link to ${v.email} again.`, details: { vacationId: v.id, emailStatus },
+    });
+  });
   res.json(vacationJson({ ...v, email_status: emailStatus }, req));
 }));
 
@@ -512,8 +582,15 @@ router.post("/api/vacations/:id/resend", asyncRoute(async (req, res) => {
 router.post("/api/vacations/:id/revoke", asyncRoute(async (req, res) => {
   const v = await findVacationById(req.params.id);
   if (!v.revoked_at) {
-    await query("UPDATE vacations SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ?", [v.id]);
-    await query("DELETE FROM vacation_sessions WHERE vacation_id = ?", [v.id]);
+    await withTransaction(async (tx) => {
+      const { rowCount } = await tx.query("UPDATE vacations SET revoked_at = UTC_TIMESTAMP(3) WHERE id = ? AND revoked_at IS NULL", [v.id]);
+      if (!rowCount) return;
+      await tx.query("DELETE FROM vacation_sessions WHERE vacation_id = ?", [v.id]);
+      await logActivity(tx, req, {
+        action: "VAC_OFF", target: v.email, summary: `Turned off the vacation link for ${v.email} (${fmtDayLong(dayString(v.start_date))} to ${fmtDayLong(dayString(v.end_date))}).`,
+        details: { vacationId: v.id },
+      });
+    });
   }
   res.json(vacationJson(await findVacationById(v.id), req));
 }));
@@ -638,12 +715,12 @@ router.get("/api/job-cards/:arn", asyncRoute(async (req, res) => {
 
 // Assign one or more technicians (body.technicianIds). A child technician brings its parent along.
 router.post("/api/job-cards/:arn/assign", asyncRoute(async (req, res) => {
-  res.json(await assignTechnicians(arnFromParam(req.params.arn), req.body));
+  res.json(await assignTechnicians(arnFromParam(req.params.arn), req.body, { log: assignLog(req) }));
 }));
 
 // Reject a job card; the indentor is emailed.
 router.post("/api/job-cards/:arn/reject", asyncRoute(async (req, res) => {
-  res.json(await rejectJobCard(arnFromParam(req.params.arn), req.body, req.admin.name));
+  res.json(await rejectJobCard(arnFromParam(req.params.arn), req.body, req.admin.name, { log: rejectLog(req) }));
 }));
 
 // ---------- protected files ----------
@@ -761,7 +838,14 @@ router.post("/api/ac-units/import/commit", csvBody, asyncRoute(async (req, res) 
         added.push(srNo);
       }
     }
-    return { added: added.length, updated, newFrom: added.length ? crewFor(Math.min(...added)) : null, newTo: added.length ? crewFor(Math.max(...added)) : null };
+    const out = { added: added.length, updated, newFrom: added.length ? crewFor(Math.min(...added)) : null, newTo: added.length ? crewFor(Math.max(...added)) : null };
+    const range = !out.newFrom ? null : out.newFrom === out.newTo ? out.newFrom : `${out.newFrom} to ${out.newTo}`;
+    await logActivity(tx, req, {
+      action: "AC_IMPORT", target: range,
+      summary: `Imported the AC list from a CSV file: ${added.length} added${range ? ` (${range})` : ""}, ${updated} updated.`,
+      details: { ...out, updatedSrNos: result.rows.filter((r) => r.action === "update" && r.provided.length).map((r) => r.srNo).slice(0, 2000) },
+    });
+    return out;
   }).catch((err) => {
     if (err.code === "ER_DUP_ENTRY") throw httpError(409, "Another change to the AC list was saved at the same time. Preview the file again and import.");
     throw err;
@@ -850,6 +934,7 @@ router.get("/api/ac-units/:sr", asyncRoute(async (req, res) => {
 
 const acErrors = (errors) => Object.assign(httpError(400, "Please correct the highlighted fields."), { errors });
 const EDIT_COLS = AC_FIELDS.map((f) => f.key).filter((k) => k !== "sr_no");
+const AC_LABELS = Object.fromEntries(AC_FIELDS.filter((f) => f.key !== "sr_no").map((f) => [f.key, f.label]));
 
 // New ACs get the next number after the highest one in the database (like an
 // auto-increment id): if the last is IACS/CREW/AC/00190 the next is ...00191.
@@ -866,6 +951,11 @@ router.post("/api/ac-units", asyncRoute(async (req, res) => {
           `INSERT INTO ac_units (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
           [crewFor(srNo), srNo, ...EDIT_COLS.map((k) => data[k])],
         );
+        await logActivity(tx, req, {
+          action: "AC_ADD", target: crewFor(srNo),
+          summary: `Added AC ${crewFor(srNo)}: ${[data.brand, data.ac_type, data.capacity_tr && `${data.capacity_tr} TR`].filter(Boolean).join(" ") || "no details"}${data.room_number ? `, room ${data.room_number}` : ""}${data.in_charge ? `, ${data.in_charge}` : ""}.`,
+          details: { srNo, data },
+        });
         return { crewSerialNumber: crewFor(srNo), srNo };
       });
       return res.status(201).json(created);
@@ -879,11 +969,21 @@ router.put("/api/ac-units/:sr", asyncRoute(async (req, res) => {
   const srNo = Number(req.params.sr) || 0;
   const { data, errors } = validateAc({ ...(req.body ?? {}), sr_no: String(srNo) });
   if (Object.keys(errors).length) throw acErrors(errors);
-  const { rowCount } = await query(
-    `UPDATE ac_units SET ${EDIT_COLS.map((k) => `${k} = ?`).join(", ")}, updated_at = UTC_TIMESTAMP(3) WHERE sr_no = ?`,
-    [...EDIT_COLS.map((k) => data[k]), srNo],
-  );
-  if (!rowCount) throw httpError(404, "AC not found.");
+  await withTransaction(async (tx) => {
+    const { rows: [before] } = await tx.query("SELECT * FROM ac_units WHERE sr_no = ? FOR UPDATE", [srNo]);
+    if (!before) throw httpError(404, "AC not found.");
+    await tx.query(
+      `UPDATE ac_units SET ${EDIT_COLS.map((k) => `${k} = ?`).join(", ")}, updated_at = UTC_TIMESTAMP(3) WHERE sr_no = ?`,
+      [...EDIT_COLS.map((k) => data[k]), srNo],
+    );
+    const { changes, text: changed } = changesBetween(before, data, AC_LABELS);
+    if (!changed) return; // saved without changes: nothing to record
+    await logActivity(tx, req, {
+      action: "AC_EDIT", target: before.crew_serial_number,
+      summary: `Edited AC ${before.crew_serial_number}: ${changed}.`,
+      details: { srNo, changes },
+    });
+  });
   res.json({ ok: true });
 }));
 
@@ -891,7 +991,7 @@ router.delete("/api/ac-units/:sr", asyncRoute(async (req, res) => {
   // Checked and deleted in one transaction with the AC row locked (a job card
   // for this AC locks the same row first, so it can't be raised in between).
   await withTransaction(async (tx) => {
-    const { rows: [ac] } = await tx.query("SELECT crew_serial_number FROM ac_units WHERE sr_no = ? FOR UPDATE", [Number(req.params.sr) || 0]);
+    const { rows: [ac] } = await tx.query("SELECT * FROM ac_units WHERE sr_no = ? FOR UPDATE", [Number(req.params.sr) || 0]);
     if (!ac) throw httpError(404, "AC not found.");
     const { rows: [use] } = await tx.query(
       `SELECT (SELECT COUNT(*) FROM job_cards WHERE crew_serial_number = ?) AS jobs,
@@ -903,6 +1003,11 @@ router.delete("/api/ac-units/:sr", asyncRoute(async (req, res) => {
       throw httpError(409, `${ac.crew_serial_number} has ${use.jobs} job card(s) and ${use.services} preventive service(s), so it can't be deleted. Edit it instead.`);
     }
     await tx.query("DELETE FROM ac_units WHERE crew_serial_number = ?", [ac.crew_serial_number]);
+    await logActivity(tx, req, {
+      action: "AC_DELETE", target: ac.crew_serial_number,
+      summary: `Deleted AC ${ac.crew_serial_number}${ac.brand ? ` (${ac.brand}${ac.room_number ? `, room ${ac.room_number}` : ""})` : ""}.`,
+      details: { deleted: Object.fromEntries(EDIT_COLS.map((k) => [k, ac[k] instanceof Date ? ac[k].toISOString() : ac[k] ?? null])) },
+    });
   }).catch((err) => {
     if (err.code === "ER_ROW_IS_REFERENCED_2") throw httpError(409, "This AC has records now, so it can't be deleted. Edit it instead.");
     throw err;
@@ -1010,6 +1115,11 @@ router.post("/api/preventive/services", asyncRoute(async (req, res) => {
       [newRef, crew, serviceType, PS_STATUS.ASSIGNED, admin.id, admin.name, admin.email,
        admin.contact_number, admin.department, tech.id, tech.name, tech.phone],
     );
+    await logActivity(tx, req, {
+      action: "PS_RAISE", target: newRef,
+      summary: `Raised ${newRef}: Preventive Service ${serviceType} for ${crew}${ac.room_number ? ` (room ${ac.room_number})` : ""}, assigned to ${tech.name}.`,
+      details: { ref: newRef, crewSerialNumber: crew, serviceType, technician: tech.name },
+    });
     return { ref: newRef, ac, tech };
   });
   const msg = serviceAssignedText({
@@ -1172,11 +1282,104 @@ router.post("/api/preventive/reset", asyncRoute(async (req, res) => {
     );
     if (archived !== rows.length) throw new Error(`Archive copied ${archived} of ${rows.length} preventive services; reset cancelled.`);
     await tx.query("DELETE FROM preventive_services");
+    await logActivity(tx, req, {
+      action: "PS_RESET", target: `FY ${status.fyLabel}`,
+      summary: `Reset the preventive service register for FY ${status.fyLabel}: ${rows.length} record(s) moved to the archive and saved as ${fileName}.`,
+      details: { resetId, removed: rows.length, exportFile: fileName },
+    });
     return body;
   });
 
   res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${fileName}"` });
   res.send(csv);
+}));
+
+// ---------- log book (every admin, store and vacation-link change) ----------
+
+const LOG_PAGE = 50;
+const LOG_DAY = /^\d{4}-\d{2}-\d{2}$/;
+// "2026-12-10" (India time) -> the UTC moment that day starts.
+const istDayStart = (d) => new Date(`${d}T00:00:00+05:30`);
+
+function logFilters(req) {
+  const where = [];
+  const args = [];
+  const who = text(req.query.who, 40);
+  const m = /^(admin|store|vacation)(?::(\d+))?$/.exec(who);
+  if (m) {
+    where.push("l.role = ?"); args.push(m[1]);
+    if (m[2]) { where.push("l.account_id = ?"); args.push(Number(m[2])); }
+  }
+  const action = text(req.query.action, 32);
+  if (ACTIONS[action]) { where.push("l.action = ?"); args.push(action); }
+  const from = text(req.query.from, 10);
+  if (LOG_DAY.test(from) && validDay(from)) { where.push("l.created_at >= ?"); args.push(istDayStart(from)); }
+  const to = text(req.query.to, 10);
+  if (LOG_DAY.test(to) && validDay(to)) { where.push("l.created_at < ? + INTERVAL 1 DAY"); args.push(istDayStart(to)); }
+  const q = text(req.query.q, 100);
+  if (q) {
+    const like = likeArg(q);
+    where.push("(l.target LIKE ? OR l.summary LIKE ? OR l.account_name LIKE ? OR l.ip LIKE ?)");
+    args.push(like, like, like, like);
+  }
+  return { sql: where.length ? `WHERE ${where.join(" AND ")}` : "", args };
+}
+
+const parseDetails = (d) => { try { return d ? JSON.parse(d) : null; } catch { return null; } };
+const logJson = (l) => ({
+  id: Number(l.id),
+  at: fmt(l.created_at),
+  role: l.role,
+  roleLabel: ROLE_LABELS[l.role] ?? l.role,
+  who: l.account_name,
+  action: l.action,
+  actionLabel: ACTIONS[l.action] ?? l.action,
+  target: l.target,
+  summary: l.summary,
+  details: parseDetails(l.details),
+  ip: l.ip,
+  device: l.user_agent ? describeDevice(l.user_agent) : null,
+});
+
+router.get("/api/log-book", asyncRoute(async (req, res) => {
+  const { sql, args } = logFilters(req);
+  const page = pageOf(req);
+  const { rows: [{ n }] } = await query(`SELECT COUNT(*) AS n FROM activity_log l ${sql}`, args);
+  const { rows } = await query(
+    `SELECT l.* FROM activity_log l ${sql} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
+    [...args, LOG_PAGE, (page - 1) * LOG_PAGE],
+  );
+  res.json({ items: rows.map(logJson), total: Number(n), page, pages: Math.max(1, Math.ceil(Number(n) / LOG_PAGE)) });
+}));
+
+// Filter choices: everyone who has an entry, and the kinds of action.
+router.get("/api/log-book/filters", asyncRoute(async (_req, res) => {
+  const { rows } = await query(
+    `SELECT role, account_id, MAX(account_name) AS name, MAX(created_at) AS last
+       FROM activity_log GROUP BY role, account_id ORDER BY role, name`,
+  );
+  res.json({
+    people: rows.map((r) => ({
+      value: r.role === "vacation" ? "vacation" : `${r.role}:${r.account_id ?? 0}`,
+      label: r.role === "vacation" ? "Vacation links" : `${r.name} (${ROLE_LABELS[r.role] ?? r.role})`,
+    })).filter((p, i, all) => all.findIndex((x) => x.value === p.value) === i),
+    actions: Object.entries(ACTIONS).map(([value, label]) => ({ value, label })),
+  });
+}));
+
+// The filtered log book as a CSV file (up to 50,000 entries).
+router.get("/api/log-book.csv", asyncRoute(async (req, res) => {
+  const { sql, args } = logFilters(req);
+  const { rows } = await query(`SELECT l.* FROM activity_log l ${sql} ORDER BY l.created_at DESC, l.id DESC LIMIT 50000`, args);
+  const head = ["Time (India)", "User type", "User", "Action", "Concerning", "What was done", "Details", "IP address", "Device"];
+  const lines = [head.map(csvCell).join(",")];
+  for (const r of rows) {
+    const j = logJson(r);
+    lines.push([j.at, j.roleLabel, j.who, j.actionLabel, j.target, j.summary, r.details ?? "", j.ip, j.device].map(csvCell).join(","));
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="log-book-${stamp}.csv"` });
+  res.send(`﻿${lines.join("\r\n")}\r\n`);
 }));
 
 // JSON errors for the admin API.

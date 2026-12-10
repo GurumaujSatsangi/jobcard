@@ -15,7 +15,7 @@ const text = (v, max = 100) => (typeof v === "string" ? v.trim().slice(0, max) :
 
 const sessionJson = (s) => ({ ...s, signedInAt: fmt(s.signedInAt), lastActiveAt: fmt(s.lastActiveAt), expiresAt: fmt(s.expiresAt) });
 
-// Adds "location" (city, region, country) to each item with an ip (lookups are cached in Redis).
+// Adds "location" (city, region, country) to each item with an ip (lookups are kept in memory).
 async function withLocations(list) {
   const ips = [...new Set(list.map((x) => x.ip).filter(Boolean))].slice(0, 60);
   const geo = new Map(await Promise.all(ips.map(async (ip) => [ip, await lookupGeo(ip).catch(() => null)])));

@@ -3,6 +3,7 @@ import express from "express";
 import path from "node:path";
 import fs from "node:fs";
 import cookieParser from "cookie-parser";
+import compression from "compression";
 import crypto from "node:crypto";
 import { initDb } from "./db.js";
 import { pruneLoginEvents } from "./login-history.js";
@@ -38,6 +39,11 @@ app.use((_req, res, next) => {
   });
   next();
 });
+// Compress text answers (pages, JSON, scripts, styles, CSV) with gzip: usually
+// 70-80% smaller, which matters most on mobile data and busy Wi-Fi. Images,
+// PDFs and uploads are already compressed and are sent as they are.
+app.use(compression());
+
 // Key for signed cookies (one-time flash messages), derived from JWT_SECRET.
 const cookieSecret = crypto.createHmac("sha256", process.env.JWT_SECRET ?? "").update("cookie-signing").digest("hex");
 app.use(cookieParser(cookieSecret));
@@ -45,12 +51,25 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 // Telegram bot updates by webhook (only used with TELEGRAM_MODE=webhook; see telegram.js).
 app.post(WEBHOOK_PATH, handleTelegramWebhook);
-app.use(express.static(path.resolve("public")));
-app.use("/vendor/bootstrap", express.static(path.resolve("node_modules/bootstrap/dist")));
-app.use("/vendor/bootstrap-icons", express.static(path.resolve("node_modules/bootstrap-icons/font")));
+
+// Static files and browser caching:
+// - The portal's own scripts and styles (/js, /css) change with every update,
+//   so browsers keep them but check with the server before each use ("no-cache"
+//   + ETag: an unchanged file costs a tiny "304 Not Modified", never a stale copy).
+// - Images and the libraries under /vendor only change when the portal is
+//   updated to a new library version, so browsers keep them for a week
+//   without asking.
+const WEEK = 7 * 24 * 3600 * 1000;
+const revalidate = { setHeaders: (res) => res.set("Cache-Control", "no-cache") };
+const keepAWeek = { maxAge: WEEK };
+app.use("/js", express.static(path.resolve("public/js"), revalidate));
+app.use("/css", express.static(path.resolve("public/css"), revalidate));
+app.use(express.static(path.resolve("public"), keepAWeek));
+app.use("/vendor/bootstrap", express.static(path.resolve("node_modules/bootstrap/dist"), keepAWeek));
+app.use("/vendor/bootstrap-icons", express.static(path.resolve("node_modules/bootstrap-icons/font"), keepAWeek));
 // QR code reader for "Scan QR" on the job card form.
-app.use("/vendor/jsqr", express.static(path.resolve("node_modules/jsqr/dist")));
-app.use("/vendor/driver", express.static(path.resolve("node_modules/driver.js/dist")));
+app.use("/vendor/jsqr", express.static(path.resolve("node_modules/jsqr/dist"), keepAWeek));
+app.use("/vendor/driver", express.static(path.resolve("node_modules/driver.js/dist"), keepAWeek));
 
 app.locals.SECTIONS = SECTIONS;
 app.locals.AC_ITEM_TYPES = AC_ITEM_TYPES;

@@ -66,7 +66,7 @@ const loginLimiter = rateLimit({
 router.get("/login", async (req, res, next) => {
   try {
     if (await getTechnician(req, res)) return res.redirect("/technician");
-    res.render("technician/login", { title, error: null });
+    res.render("technician/login", { title, error: technicianAuth.endedNotice(req, res) });
   } catch (err) {
     next(err);
   }

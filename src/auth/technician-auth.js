@@ -48,12 +48,12 @@ export const clearAuthCookies = auth.clearCookies;
 
 export const requireTechnician = auth.requireAccount((req, res) => {
   if (req.originalUrl.startsWith("/technician/api/")) {
-    return res.status(401).json({ error: "Your session has ended. Please log in again." });
+    return res.status(401).json({ error: req.sessionEndedMessage ?? "Your session has ended. Please log in again." });
   }
   if (req.method === "GET") return res.redirect("/technician/login");
   return res.status(401).render("technician/login", {
     title: "Technician Login",
-    error: "Your session has ended. Please log in again.",
+    error: req.sessionEndedMessage ?? "Your session has ended. Please log in again.",
   });
 });
 

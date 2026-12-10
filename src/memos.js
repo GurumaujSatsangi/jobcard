@@ -58,7 +58,7 @@ export function readMemo(body) {
 }
 
 /** Save a memo with the next number of the current memo year. */
-export async function createMemo(body, { storeId = null, addedBy }) {
+export async function createMemo(body, { storeId = null, addedBy, log }) {
   const { date, description } = readMemo(body);
   const id = await withTransaction(async (tx) => {
     const start = await getMemoYear(tx.query, { lock: true }); // a reset can't happen mid-way
@@ -67,6 +67,7 @@ export async function createMemo(body, { storeId = null, addedBy }) {
       "INSERT INTO store_memos (memo_no, memo_date, description, added_by_store_id, added_by_name) VALUES (?,?,?,?,?)",
       [memoNo, date, description, storeId, addedBy],
     );
+    if (log) await log(tx, { memoNo, date, description });
     return insertId;
   });
   const { rows: [m] } = await query("SELECT * FROM store_memos WHERE id = ?", [id]);
@@ -80,7 +81,7 @@ export async function createMemo(body, { storeId = null, addedBy }) {
  * (e.g. "2026-27"): if the year has moved on since, nothing changes, so a
  * double click can't skip a year.
  */
-export async function resetMemoYear(fromYear) {
+export async function resetMemoYear(fromYear, { log } = {}) {
   await withTransaction(async (tx) => {
     const current = await getMemoYear(tx.query, { lock: true });
     if (fromYear !== undefined && fromYear !== yearLabel(current)) {
@@ -97,6 +98,7 @@ export async function resetMemoYear(fromYear) {
        ON DUPLICATE KEY UPDATE last_value = GREATEST(last_value, VALUES(last_value))`,
       [start, Number(used)],
     );
+    if (log) await log(tx, { from: yearLabel(current), to: yearLabel(start) });
   });
   return memoStatus();
 }

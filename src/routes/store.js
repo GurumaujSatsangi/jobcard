@@ -22,6 +22,7 @@ import { listMemos, createMemo } from "../memos.js";
 import { verifyStore, startSession, endSession, getStoreUser, requireStore, storeAuth } from "../auth/store-auth.js";
 import { loginActivityRouter } from "./login-activity.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
+import { logActivity, changesBetween, memoLog } from "../activity-log.js";
 
 const router = Router();
 // Inventory API (items, keytags, purchases). Mounted at /store/api here and at
@@ -62,7 +63,7 @@ const loginLimiter = rateLimit({
 
 router.get("/login", asyncRoute(async (req, res) => {
   if (await getStoreUser(req, res)) return res.redirect("/store");
-  res.render("store/login", { title, error: null, email: "" });
+  res.render("store/login", { title, error: storeAuth.endedNotice(req, res), email: "" });
 }));
 
 router.post("/login", loginLimiter, asyncRoute(async (req, res) => {
@@ -202,6 +203,11 @@ inv.post("/items", asyncRoute(async (req, res) => {
       "INSERT INTO inventory_items (item_code, item_name, make, unit, decimal_allowed) VALUES (?,?,?,?,?)",
       [code, name, make, unit.value, unit.decimal ? 1 : 0],
     );
+    await logActivity(tx, req, {
+      action: "ITEM_ADD", target: code,
+      summary: `Registered item ${code}: ${name}${make ? ` (${make})` : ""}, unit ${unit.value}.`,
+      details: { itemId: insertId, code, name, make: make || null, unit: unit.value },
+    });
     return insertId;
   });
   const { rows: [item] } = await query("SELECT * FROM inventory_items WHERE id = ?", [id]);
@@ -215,10 +221,17 @@ inv.put("/items/:id", asyncRoute(async (req, res) => {
   // An item whose stock has decimals keeps allowing decimal quantities, even
   // with a whole-number unit (e.g. 3.5 Nos imported from the stock register).
   const decimal = unit.decimal || toMilli(item.quantity) % 1000 !== 0;
-  await query(
-    "UPDATE inventory_items SET item_name = ?, make = ?, unit = ?, decimal_allowed = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?",
-    [name, make || null, unit.value, decimal ? 1 : 0, item.id],
-  );
+  await withTransaction(async (tx) => {
+    await tx.query(
+      "UPDATE inventory_items SET item_name = ?, make = ?, unit = ?, decimal_allowed = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?",
+      [name, make || null, unit.value, decimal ? 1 : 0, item.id],
+    );
+    const { changes, text } = changesBetween(item, { item_name: name, make: make || null, unit: unit.value }, { item_name: "Description", make: "Make", unit: "Unit" });
+    if (!text) return;
+    await logActivity(tx, req, {
+      action: "ITEM_EDIT", target: item.item_code, summary: `Edited item ${item.item_code}: ${text}.`, details: { itemId: item.id, changes },
+    });
+  });
   res.json(itemJson(await findItem(item.id)));
 }));
 
@@ -347,6 +360,12 @@ inv.post("/items/:id/purchases", (req, res, next) => {
           "UPDATE inventory_items SET quantity = quantity + ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?",
           [fromMilli(toMilli(qty)), item.id],
         );
+        await logActivity(tx, req, {
+          action: "PURCHASE_ADD", target: item.item_code,
+          summary: `Added a purchase of ${pretty(fromMilli(toMilli(qty)))} ${item.unit} of ${item.item_code} ${item.item_name} (purchase head ${head}${rate ? `, rate ₹${rate}` : ""}).`,
+          details: { itemId: item.id, purchaseHead: head, quantity: pretty(fromMilli(toMilli(qty))), rate: rate || null, remarks: remarks || null,
+            poFile: po?.originalname ?? null, invoiceFile: inv?.originalname ?? null },
+        });
       });
       const { rows: [fresh] } = await query("SELECT * FROM inventory_items WHERE id = ?", [item.id]);
       res.status(201).json(itemJson(fresh));
@@ -479,6 +498,13 @@ async function insertLines(tx, issueId, wanted, items) {
   }
 }
 
+// Item lines of a slip, for the log book.
+const lineList = (wanted, items) => [...wanted].map(([id, milli]) => {
+  const it = items.get(id);
+  return { code: it.item_code, name: it.item_name, quantity: pretty(fromMilli(milli)), unit: it.unit };
+});
+const lineText = (wanted, items) => lineList(wanted, items).map((l) => `${l.name} ${l.quantity} ${l.unit}`).join(", ");
+
 // New slip for an ARN (first issue, or issuing more later).
 router.post("/api/job-cards/:arn/issues", asyncRoute(async (req, res) => {
   const { mrSlipNo, wanted } = readSlip(req.body);
@@ -493,6 +519,12 @@ router.post("/api/job-cards/:arn/issues", asyncRoute(async (req, res) => {
     );
     await insertLines(tx, insertId, wanted, items);
     await refreshJobCard(tx, jc.id);
+    const lines = lineText(wanted, items);
+    await logActivity(tx, req, {
+      action: "ISSUE_ADD", target: jc.arn,
+      summary: `Issued material for ${jc.arn} on MR slip ${mrSlipNo}: ${lines}.`,
+      details: { issueId: insertId, mrSlipNo, items: lineList(wanted, items) },
+    });
     return { issueId: insertId, arn: jc.arn };
   });
   res.status(201).json(result);
@@ -508,7 +540,7 @@ router.put("/api/issues/:id", asyncRoute(async (req, res) => {
     const { rows: [jc] } = await tx.query("SELECT id, arn, status FROM job_cards WHERE id = ? FOR UPDATE", [slip.job_card_id]);
     if (!ISSUABLE.includes(jc.status)) throw httpError(409, `This job card is "${jc.status}", so its issues can't be changed.`);
 
-    const { rows: oldLines } = await tx.query("SELECT item_id, quantity FROM material_issue_items WHERE issue_id = ?", [issueId]);
+    const { rows: oldLines } = await tx.query("SELECT item_id, item_code, item_name, unit, quantity FROM material_issue_items WHERE issue_id = ?", [issueId]);
     const old = new Map();
     for (const l of oldLines) old.set(l.item_id, (old.get(l.item_id) ?? 0) + toMilli(l.quantity));
     const deltas = new Map();
@@ -522,6 +554,17 @@ router.put("/api/issues/:id", asyncRoute(async (req, res) => {
       [mrSlipNo, req.store.name, issueId],
     );
     await refreshJobCard(tx, jc.id);
+    const was = oldLines.map((l) => `${l.item_name} ${pretty(l.quantity)} ${l.unit}`).join(", ") || "nothing";
+    const now = lineText(wanted, items);
+    await logActivity(tx, req, {
+      action: "ISSUE_EDIT", target: jc.arn,
+      summary: `Edited MR slip ${slip.mr_slip_no}${slip.mr_slip_no !== mrSlipNo ? ` (now ${mrSlipNo})` : ""} of ${jc.arn}: was ${was}; now ${now}.`,
+      details: {
+        issueId, mrSlipNo: { from: slip.mr_slip_no, to: mrSlipNo },
+        before: oldLines.map((l) => ({ code: l.item_code, name: l.item_name, quantity: pretty(l.quantity), unit: l.unit })),
+        after: lineList(wanted, items),
+      },
+    });
     return { issueId, arn: jc.arn };
   });
   res.json(result);
@@ -533,7 +576,7 @@ router.put("/api/issues/:id", asyncRoute(async (req, res) => {
 router.get("/api/memos", asyncRoute(async (_req, res) => res.json(await listMemos())));
 
 router.post("/api/memos", asyncRoute(async (req, res) => {
-  res.status(201).json(await createMemo(req.body, { storeId: req.store.id, addedBy: req.store.name }));
+  res.status(201).json(await createMemo(req.body, { storeId: req.store.id, addedBy: req.store.name, log: memoLog(req) }));
 }));
 
 // JSON errors for the store API.

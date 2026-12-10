@@ -10,17 +10,18 @@
 //   short grace window is treated as theft and revokes the session.
 // - Each role has its own cookies, JWT audience and session table, so a
 //   technician token can never be used as an admin token.
-// - Session checks are answered from Redis (encrypted copy of the session
-//   row, see cache.js) and only go to MySQL when the copy is missing or the
-//   session / account tables changed. MySQL keeps the durable record, so a
-//   Redis restart never signs anyone out.
+// - Session checks read the session row from MySQL (one primary-key lookup).
+// - One session per account: signing in ends the account's other sessions
+//   (end_reason 'REPLACED'). The old device is sent to the sign-in page with
+//   a message saying the account signed in on another device.
 // - Sign-ins, sign-outs, remote sign-outs and stolen-token detections are
 //   recorded in the login history (login-history.js).
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
-import { query } from "../db.js";
-import { cached, redisKey } from "../cache.js";
+import { query, withTransaction } from "../db.js";
 import { recordLoginEvent, clientIp, describeDevice } from "../login-history.js";
+
+export const REPLACED_MESSAGE = "You were signed out because your account was signed in on another device.";
 
 const ACCESS_TTL_SEC = 15 * 60;
 const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -79,21 +80,31 @@ export function createSessionAuth(o) {
          FROM ${o.sessionTable} s
          JOIN ${o.accountTable} a ON a.id = s.${o.accountKey}
         WHERE s.id = ?`;
-  // The session row (from Redis when possible). Revocation, expiry and the
-  // account being active are checked here rather than in SQL, so the cached
-  // copy never depends on the clock. The copy is dropped as soon as any row
-  // of the session or account table changes (sign-out, rotation, deactivation).
-  async function loadActiveSession(sid, accountId) {
+  // The session row, if it is still usable. A session ended by a sign-in on
+  // another device marks the request, so the old device can be told why.
+  async function loadActiveSession(sid, accountId, req) {
     if (!SID_RE.test(sid ?? "")) return null;
-    const row = await cached(
-      redisKey("sess", o.role, sid),
-      [o.sessionTable, o.accountTable],
-      async () => (await query(sessionSql, [sid])).rows[0] ?? null,
-      { force: true, ttl: 15 * 60 },
-    );
-    if (!row || row.revoked_at || !row.account_active || new Date(row.expires_at).getTime() <= Date.now()) return null;
+    const row = (await query(sessionSql, [sid])).rows[0] ?? null;
+    if (!row) return null;
     if (accountId && Number(row.account_id) !== Number(accountId)) return null;
+    if (row.revoked_at && row.end_reason === "REPLACED" && req) req.sessionEndedMessage = REPLACED_MESSAGE;
+    if (row.revoked_at || !row.account_active || new Date(row.expires_at).getTime() <= Date.now()) return null;
     return row;
+  }
+
+  // "Signed in on another device" notice, carried to the sign-in page in a
+  // short-lived signed cookie (API calls are answered with 401 and the page
+  // then opens the sign-in page itself).
+  const ENDED_COOKIE = `jc_${o.role}_ended`;
+  const endedOpts = { ...cookieBase, path: o.basePath, signed: true };
+  const noteEnded = (req, res) => {
+    if (req.sessionEndedMessage) res.cookie(ENDED_COOKIE, "replaced", { ...endedOpts, maxAge: 10 * 60 * 1000 });
+  };
+  /** The message to show on the sign-in page (once), or null. */
+  function endedNotice(req, res) {
+    const noted = req.signedCookies?.[ENDED_COOKIE];
+    if (noted) res.clearCookie(ENDED_COOKIE, endedOpts);
+    return noted === "replaced" || req.sessionEndedMessage ? REPLACED_MESSAGE : null;
   }
 
   // Login history entry for this role.
@@ -106,16 +117,38 @@ export function createSessionAuth(o) {
     return acc;
   };
 
+  // Signs the account in on this device and ends its sessions everywhere else.
+  // The account row is locked, so two sign-ins at the same moment can't both
+  // keep a session.
   async function startSession(res, account, req) {
     const sid = crypto.randomUUID();
     const secret = newRefreshSecret();
-    await query(
-      `INSERT INTO ${o.sessionTable} (id, ${o.accountKey}, refresh_hash, expires_at, user_agent, ip)
-       VALUES (?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? SECOND, ?, ?)`,
-      [sid, account.id, sha256(secret), Math.round(REFRESH_TTL_MS / 1000), req.get("user-agent")?.slice(0, 300) ?? null, clientIp(req)],
-    );
+    const replaced = await withTransaction(async (tx) => {
+      await tx.query(`SELECT id FROM ${o.accountTable} WHERE id = ? FOR UPDATE`, [account.id]);
+      const { rows } = await tx.query(
+        `SELECT id FROM ${o.sessionTable}
+          WHERE ${o.accountKey} = ? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(3)`,
+        [account.id],
+      );
+      if (rows.length) {
+        await tx.query(
+          `UPDATE ${o.sessionTable} SET revoked_at = UTC_TIMESTAMP(3), end_reason = 'REPLACED' WHERE id IN (?)`,
+          [rows.map((r) => r.id)],
+        );
+      }
+      await tx.query(
+        `INSERT INTO ${o.sessionTable} (id, ${o.accountKey}, refresh_hash, expires_at, user_agent, ip)
+         VALUES (?, ?, ?, UTC_TIMESTAMP(3) + INTERVAL ? SECOND, ?, ?)`,
+        [sid, account.id, sha256(secret), Math.round(REFRESH_TTL_MS / 1000), req.get("user-agent")?.slice(0, 300) ?? null, clientIp(req)],
+      );
+      return rows.map((r) => r.id);
+    });
     setCookies(res, signAccess(account.id, sid), `${sid}.${secret}`);
+    res.clearCookie(ENDED_COOKIE, endedOpts);
     await record(req, "LOGIN", account, { sessionId: sid });
+    for (const old of replaced) {
+      await record(req, "REVOKED", account, { sessionId: old, detail: "Signed in on another device" });
+    }
     return sid;
   }
 
@@ -177,7 +210,7 @@ export function createSessionAuth(o) {
     const [sid, secret] = raw.split(".");
     if (!SID_RE.test(sid) || !secret) return null;
 
-    const session = await loadActiveSession(sid);
+    const session = await loadActiveSession(sid, null, req);
     if (!session) return null;
 
     const presented = sha256(secret);
@@ -225,7 +258,7 @@ export function createSessionAuth(o) {
     if (at) {
       try {
         const payload = jwt.verify(at, JWT_SECRET, { issuer: ISSUER, audience: o.role, algorithms: ["HS256"] });
-        const session = await loadActiveSession(payload.sid, Number(payload.sub));
+        const session = await loadActiveSession(payload.sid, Number(payload.sub), req);
         if (session) return toAccount(session);
         clearCookies(res); // session revoked or account deactivated
         return null;
@@ -242,6 +275,7 @@ export function createSessionAuth(o) {
       const account = await getAccount(req, res);
       if (!account) {
         clearCookies(res);
+        noteEnded(req, res);
         return onMissing(req, res);
       }
       req[o.role] = account;
@@ -252,7 +286,7 @@ export function createSessionAuth(o) {
     }
   };
 
-  return { startSession, endSession, getAccount, requireAccount, clearCookies, revokeAllFor, listSessions, revokeSession, record, role: o.role };
+  return { startSession, endSession, getAccount, requireAccount, clearCookies, revokeAllFor, listSessions, revokeSession, record, endedNotice, role: o.role };
 }
 
 // Blocks cross-site form posts (CSRF) in addition to SameSite=Strict cookies.

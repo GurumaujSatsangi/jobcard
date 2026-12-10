@@ -36,9 +36,9 @@ export const getAdmin = auth.getAccount;
 // Pages redirect to the login page; JSON API calls get a 401.
 export const requireAdmin = auth.requireAccount((req, res) => {
   if (req.path.startsWith("/api/") || req.get("accept")?.includes("application/json")) {
-    return res.status(401).json({ error: "Your session has ended. Please sign in again." });
+    return res.status(401).json({ error: req.sessionEndedMessage ?? "Your session has ended. Please sign in again." });
   }
   if (req.method === "GET") return res.redirect("/admin/login");
-  return res.status(401).render("admin/login", { title: "Admin Login", error: "Your session has ended. Please sign in again." });
+  return res.status(401).render("admin/login", { title: "Admin Login", error: req.sessionEndedMessage ?? "Your session has ended. Please sign in again." });
 });
 export { auth as adminAuth };

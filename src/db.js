@@ -4,7 +4,7 @@
 // time_zone to UTC and mysql2 reads/writes JS Dates as UTC (timezone: "Z").
 // The app formats them for India time when displaying.
 import mysql from "mysql2/promise";
-import { bumpTables, cachedSql, closeRedis, writtenTables } from "./cache.js";
+import { bumpTables, cachedSql, useVersionStore, writtenTables } from "./cache.js";
 
 export const pool = mysql.createPool({
   host: process.env.DB_HOST === "mysql" ? "localhost" : process.env.DB_HOST || "localhost",
@@ -66,13 +66,6 @@ export async function getConnection() {
   return conn;
 }
 
-// Scripts end with pool.end(): close the Redis connection too, so they exit.
-const endPool = pool.end.bind(pool);
-pool.end = async () => {
-  await closeRedis();
-  return endPool();
-};
-
 // Runs one statement. Returns { rows, rowCount, insertId } like before, so
 // callers don't need to know about mysql2's [result, fields] tuple.
 async function run(conn, sql, params = []) {
@@ -115,6 +108,24 @@ async function direct(sql, params) {
   }
 }
 
+// The cache's version numbers live in MySQL (table cache_versions), so every
+// portal process, cron job and import script sees the same numbers.
+useVersionStore({
+  async read(names) {
+    const { rows } = await direct("SELECT name, version FROM cache_versions WHERE name IN (?)", [names]);
+    return new Map(rows.map((r) => [r.name, Number(r.version)]));
+  },
+  async bump(names) {
+    // Sorted, so two processes raising the same numbers lock rows in the same order.
+    const sorted = [...new Set(names)].sort();
+    await direct(
+      `INSERT INTO cache_versions (name, version) VALUES ${sorted.map(() => "(?, 1)").join(", ")}
+       ON DUPLICATE KEY UPDATE version = version + 1`,
+      sorted,
+    );
+  },
+});
+
 // Outside a transaction every statement commits at once, so a change bumps
 // the versions of its tables right away (see cache.js).
 export async function query(sql, params) {
@@ -125,7 +136,7 @@ export async function query(sql, params) {
 }
 
 /**
- * Like query(), for SELECTs whose result may come from the Redis cache. The
+ * Like query(), for SELECTs whose result may come from the memory cache. The
  * cached copy is only used while none of the tables in the SQL has changed.
  * Never use it for SQL that depends on the clock (NOW(), UTC_TIMESTAMP()...).
  */
@@ -319,6 +330,7 @@ const SCHEMA = [
      last_used_at       DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
      expires_at         DATETIME(3)  NOT NULL,
      revoked_at         DATETIME(3),
+     end_reason         VARCHAR(16),
      user_agent         VARCHAR(300),
      ip                 VARCHAR(64),
      KEY technician_sessions_tech_idx (technician_id),
@@ -374,6 +386,7 @@ const SCHEMA = [
      last_used_at       DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
      expires_at         DATETIME(3)  NOT NULL,
      revoked_at         DATETIME(3),
+     end_reason         VARCHAR(16),
      user_agent         VARCHAR(300),
      ip                 VARCHAR(64),
      KEY admin_sessions_admin_idx (admin_id),
@@ -450,6 +463,7 @@ const SCHEMA = [
      last_used_at       DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
      expires_at         DATETIME(3)  NOT NULL,
      revoked_at         DATETIME(3),
+     end_reason         VARCHAR(16),
      user_agent         VARCHAR(300),
      ip                 VARCHAR(64),
      KEY store_sessions_store_idx (store_id),
@@ -641,6 +655,35 @@ const SCHEMA = [
      CONSTRAINT vacation_sessions_vac_fk FOREIGN KEY (vacation_id) REFERENCES vacations (id) ON DELETE CASCADE
    ) ${TABLE_OPTS}`,
 
+  // Cache version numbers, one per table (see cache.js). Every change raises
+  // the number of the tables it touched, so every portal process knows its
+  // in-memory copies of them are out of date.
+  `CREATE TABLE IF NOT EXISTS cache_versions (
+     name     VARCHAR(64)     NOT NULL PRIMARY KEY,
+     version  BIGINT UNSIGNED NOT NULL DEFAULT 0
+   ) ${TABLE_OPTS}`,
+
+  // Log book: every change made by admins, the store and the vacation link
+  // (see activity-log.js). Never changed or deleted by the portal.
+  `CREATE TABLE IF NOT EXISTS activity_log (
+     id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+     created_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+     role          VARCHAR(16)  NOT NULL,
+     account_id    INT UNSIGNED,
+     account_name  VARCHAR(255) NOT NULL,
+     action        VARCHAR(32)  NOT NULL,
+     target        VARCHAR(128),
+     summary       VARCHAR(1000) NOT NULL,
+     details       TEXT,
+     ip            VARCHAR(64),
+     user_agent    VARCHAR(300),
+     session_id    CHAR(36),
+     KEY activity_log_time_idx (created_at, id),
+     KEY activity_log_account_idx (role, account_id, created_at),
+     KEY activity_log_action_idx (action, created_at),
+     KEY activity_log_target_idx (target)
+   ) ${TABLE_OPTS}`,
+
   // Schema updates that have finished (see initDb).
   `CREATE TABLE IF NOT EXISTS schema_migrations (
      id          VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -761,6 +804,9 @@ const ONCE = [
   "2026-12-indexes",
   "2026-12-technician-mobile-unique",
   "2026-12-check-constraints",
+  "2026-12-cache-versions",
+  "2026-12-one-session-per-account",
+  "2026-12-activity-log",
 ];
 
 async function done(id) {
@@ -1011,6 +1057,35 @@ async function migrate() {
       await q(`ALTER TABLE ${table} ADD CONSTRAINT ${name} CHECK (${expr})`);
     }
     return all;
+  });
+
+  // The cache_versions table itself is created with the schema above; this
+  // step only records that this database has it (for `npm run migrate -- --check`).
+  await once("2026-12-cache-versions", async () => tableExists("cache_versions"));
+
+  // One session per account: why a session ended ('REPLACED' = the account
+  // signed in on another device), so the old device can be told.
+  await once("2026-12-one-session-per-account", async () => {
+    for (const table of ["admin_sessions", "technician_sessions", "store_sessions"]) {
+      if (!(await columnExists(table, "end_reason"))) await q(`ALTER TABLE ${table} ADD COLUMN end_reason VARCHAR(16) AFTER revoked_at`);
+    }
+  });
+
+  // Log book (table created with the schema above). Triggers make the
+  // database itself refuse to change or delete entries. Creating triggers
+  // needs the TRIGGER privilege (and on some servers SUPER); without it the
+  // log book still works, only without this extra protection.
+  await once("2026-12-activity-log", async () => {
+    for (const [name, op] of [["activity_log_no_update", "UPDATE"], ["activity_log_no_delete", "DELETE"]]) {
+      const { rows } = await q("SELECT 1 FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND trigger_name = ?", [name]);
+      if (rows.length) continue;
+      try {
+        await q(`CREATE TRIGGER ${name} BEFORE ${op} ON activity_log FOR EACH ROW
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The log book can''t be changed or deleted.'`);
+      } catch (err) {
+        console.warn(`Log book: couldn't add the ${name} trigger (${err.message}). Entries are still recorded.`);
+      }
+    }
   });
 
   if (await acUnitsNeedsUpgrade()) {

@@ -64,6 +64,13 @@
           <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#loginActivityDialog">Open</button>
         </section>
       </div>
+      <div class="col-12 md:col-4">
+        <section class="panel panel-body action-card">
+          <h2><i class="bi bi-journal-bookmark" aria-hidden="true"></i> Log book</h2>
+          <p>Every change made by admins and the store: who did what, when, from which device, with the old and new values.</p>
+          <button type="button" class="btn btn-solid theme-primary" data-bs-toggle="dialog" data-bs-target="#logBookDialog">Open</button>
+        </section>
+      </div>
     </div>
   </div>
 </main>
@@ -488,4 +495,24 @@
 
 <%- include("../partials/login-activity-dialog", { activityApi: "/admin/api/login-activity", loginUrl: "/admin/login", canSeeAll: true }) %>
 
-<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js", "/js/store-inventory.js", "/js/admin-profile.js", "/js/login-activity.js"] }) %>
+<%# Log book: every change made by admins, the store and vacation links. %>
+<dialog class="dialog dialog-xl dialog-scrollable admin-dialog" id="logBookDialog" aria-labelledby="logBookTitle">
+  <div class="dialog-header">
+    <h2 class="dialog-title" id="logBookTitle">Log book</h2>
+    <button type="button" class="btn-close" data-bs-dismiss="dialog" aria-label="Close"></button>
+  </div>
+  <div class="dialog-body">
+    <form class="toolbar lb-filters" id="lbFilters" role="search">
+      <input type="search" class="form-control" name="q" placeholder="Search ARN, CREW no., item code, name, IP or text" aria-label="Search the log book">
+      <select class="form-control" name="who" aria-label="Who"><option value="">Everyone</option></select>
+      <select class="form-control" name="action" aria-label="Action"><option value="">All actions</option></select>
+      <label class="lb-date"><span>From</span><input type="date" class="form-control" name="from" aria-label="From date"></label>
+      <label class="lb-date"><span>To</span><input type="date" class="form-control" name="to" aria-label="To date"></label>
+      <a class="btn btn-outline theme-primary" id="lbCsv" href="/admin/api/log-book.csv" download><i class="bi bi-download" aria-hidden="true"></i> Download CSV</a>
+    </form>
+    <div id="lbList"></div>
+    <p class="small text-muted-2 mt-4 mb-0">Times are India time. Entries are saved together with the change they describe and can't be edited or deleted. Passcodes and passwords are never recorded. Sign-ins and sign-outs are in Login activity.</p>
+  </div>
+</dialog>
+
+<%- include("../partials/footer", { scripts: ["/js/admin.js", "/js/admin-sections.js", "/js/memos.js", "/js/store-inventory.js", "/js/admin-profile.js", "/js/login-activity.js", "/js/log-book.js"] }) %>

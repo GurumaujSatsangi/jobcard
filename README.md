@@ -172,47 +172,51 @@ ARNs look like `JC2026000001`. Only one open job card is allowed per AC.
 
 Bootstrap 6 is still alpha and differs from v5: modals are native `<dialog class="dialog">` opened with `data-bs-toggle="dialog"`; radios use `class="radio"`; buttons are `btn btn-solid theme-primary`; responsive classes use `md:col-6`; the JS bundle is an ES module (`<script type="module">`).
 
-## Redis cache and login sessions
+## Cache, compression and sign-in sessions
 
-Redis keeps copies of what the portal reads most (AC details, job card lists
-and status, preventive services, technicians, inventory, memos) and of the
-login sessions, so pages load without waiting for MySQL and the database gets
-far fewer queries. MySQL stays the master copy: if Redis is unreachable the
-portal simply reads MySQL (nothing breaks, it is just slower).
+**Query cache.** Each portal process keeps copies of what the portal reads
+most (AC details, job card lists and status, preventive services,
+technicians, inventory, memos, home page counts) in its own memory. MySQL
+stays the master copy. Nothing outside the server is used: the hosting blocks
+outgoing connections to Redis, so Redis is no longer used.
 
-```
-REDIS_URL=redis://default:<password>@<host>:<port>
-```
-
-- **Two levels.** Each portal process keeps the copies it uses in memory
-  (answers in well under a millisecond); Redis holds the shared copy, so a
-  portal that cPanel has just restarted is already warm.
-- **No stale data.** Every table has a version number in Redis. Every insert,
-  update or delete made through `src/db.js` (the portal, the vacation link, the
-  Telegram cron job, the import scripts) raises the version of the tables it
-  changed as soon as it is saved, before the page answers, and announces it to
-  all portal processes, which drop their copies. A copy is only used while the
-  versions it was read under are current. If you change data outside the portal
-  (phpMyAdmin), run `node scripts/cache.js flush`; copies also expire after
-  10 minutes anyway (15 minutes for sign-in sessions). This matters most for
-  accounts: **deactivate or sign out people in the portal, not in phpMyAdmin**.
-  Otherwise their session keeps working until the flush or the expiry.
-- **Encrypted.** Values are encrypted (AES-256-GCM) and key names are hashed
-  before they are sent, so the Redis provider never sees names, emails, IPs or
-  session data. (The free Redis Cloud database does not offer TLS; with a TLS
-  database use `rediss://`.)
-- **Sessions.** Every signed-in request checks its session from the cache
-  instead of MySQL. Signing out, signing a device out remotely, or deactivating
-  an account takes effect immediately. MySQL keeps the durable record, so a
-  Redis restart signs nobody out.
-- **Check it:** `node scripts/cache.js status` (reachability, keys, memory).
+- **No stale data.** Every table has a version number in the
+  `cache_versions` table. Every insert, update or delete made through
+  `src/db.js` (the portal, the vacation link, the Telegram cron job, the
+  import scripts) raises the version of the tables it changed as soon as it is
+  saved, before the page answers. Before a copy is used, its versions are
+  checked (one tiny query on the local MySQL), so every portal process sees a
+  change at once, even when cPanel runs several.
+- **Changes made outside the portal** (phpMyAdmin) aren't seen by the cache:
+  run `node scripts/cache.js flush` afterwards. Copies also expire after
+  10 minutes anyway.
+- If `cache_versions` is missing (schema not updated yet) or can't be read,
+  the portal simply reads MySQL directly.
+- `CACHE_ENABLED=false` turns it off; `CACHE_TTL_SECONDS` (600) and
+  `CACHE_MEMORY_MB` (32 per process) tune it.
+- **Check it:** `node scripts/cache.js status`.
 - **Measure it:** `node scripts/benchmark.js` writes
   `exports/cache-latency-report.pdf`: the time each service takes straight
   from MySQL and through the cache. Run it on the server for production
-  numbers. It only reads data and uses its own Redis keys.
+  numbers. It only reads data (and raises the `_all` version once, which
+  makes the portal re-read its cached data).
 
-The hosting must allow outgoing connections to the Redis host and port. Test
-from the cPanel terminal: `node scripts/cache.js status`.
+**Compression and browser caching.** Pages, JSON, scripts and styles are sent
+compressed (Brotli or gzip, usually 70-80% smaller). Browsers keep Bootstrap,
+icons, the other `/vendor` libraries and images for a week without asking
+again. The portal's own scripts and styles (`/js`, `/css`) are kept too but
+checked on every use (an unchanged file costs a tiny "304 Not Modified"), so
+after an update nobody runs old code. After upgrading Bootstrap or another
+`/vendor` library, some browsers may keep the old copy for up to a week:
+ask users to press Ctrl+F5 if a page looks broken.
+
+**Sign-in sessions.** One session per account: signing in on a new device
+(or browser) signs the account out everywhere else. The other device is sent
+to the sign-in page with "You were signed out because your account was signed
+in on another device.", and the login history records it ("Signed out
+remotely: Signed in on another device"). Sessions are always read from MySQL,
+so signing out, signing a device out remotely or deactivating an account takes
+effect immediately.
 
 ## Login activity (login history)
 
@@ -235,6 +239,28 @@ never recorded.
 - The visitor's IP is read from LiteSpeed's `X-Forwarded-For` header only when
   the request comes from the same machine (`trust proxy` = loopback); set
   `TRUST_PROXY` if the portal runs behind a proxy on another machine.
+
+## Log book (admin and store activity)
+
+Every change made by an admin, the store or a vacation link is recorded in
+`activity_log` (`src/activity-log.js`): who did it, when, from which IP and
+device, what it concerned (ARN, CREW number, item code, technician, memo…), a
+plain-language summary, and the old and new values as JSON.
+
+- Recorded: assigning and rejecting job cards; adding, editing, deactivating,
+  reactivating and deleting technicians and giving or resetting passcodes; AC
+  add / edit / delete / CSV import; preventive services raised and the yearly
+  reset; memos and the memo year; inventory items, purchases, stock
+  corrections and material issue slips (new and edited); vacation links turned
+  on, re-sent and turned off. Sign-ins are in **Login activity** instead.
+- Each entry is written in the same database transaction as the change, so a
+  change is never saved without its entry, and a refused change leaves none.
+- The schema update adds triggers that make the database refuse `UPDATE` and
+  `DELETE` on `activity_log`. If the database user isn't allowed to create
+  triggers it prints a warning and the log book still works.
+- Kept forever. Passcodes and passwords are never recorded.
+- **Admin:** dashboard card **Log book**: search, filter by person, action and
+  dates, see the old and new values, and **Download CSV** of the filtered list.
 
 ## Telegram job alerts for technicians
 

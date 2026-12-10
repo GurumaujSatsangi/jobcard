@@ -36,9 +36,9 @@ export const getStoreUser = auth.getAccount;
 // Pages redirect to the login page; JSON API calls get a 401.
 export const requireStore = auth.requireAccount((req, res) => {
   if (req.path.startsWith("/api/")) {
-    return res.status(401).json({ error: "Your session has ended. Please sign in again." });
+    return res.status(401).json({ error: req.sessionEndedMessage ?? "Your session has ended. Please sign in again." });
   }
   if (req.method === "GET") return res.redirect("/store/login");
-  return res.status(401).render("store/login", { title: "Store Login", error: "Your session has ended. Please sign in again.", email: "" });
+  return res.status(401).render("store/login", { title: "Store Login", error: req.sessionEndedMessage ?? "Your session has ended. Please sign in again.", email: "" });
 });
 export { auth as storeAuth };

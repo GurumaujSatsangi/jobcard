@@ -6,14 +6,13 @@
 // marked "new location".
 //
 // The location lookup runs after the response is sent, so it never slows
-// sign-in down; results are cached in Redis for 7 days per IP.
+// sign-in down; results are kept in memory for 7 days per IP.
 //
 // .env: GEOIP_LOOKUP=false turns the location lookup off (IP addresses are
 //       still recorded). Lookups send the visitor's IP address to ipwho.is
 //       (fallback ipapi.co).
 import net from "node:net";
 import { query } from "./db.js";
-import { getSecret, redisKey, setSecret } from "./cache.js";
 
 export const EVENTS = {
   LOGIN: "Signed in",
@@ -82,13 +81,17 @@ async function fetchJson(url) {
   return res.json();
 }
 
+// Recent lookups (per process), so the same IP isn't looked up again for a week.
+const GEO_TTL_MS = 7 * 24 * 3600 * 1000;
+const GEO_MAX = 2000;
+const geoCache = new Map(); // ip -> { geo, exp }
+
 /** { city, region, country, isp, lat, lon } or null. */
 export async function lookupGeo(ip) {
   if (isPrivateIp(ip)) return { city: null, region: null, country: "Local network", isp: null, lat: null, lon: null };
   if (!geoEnabled()) return null;
-  const key = redisKey("geo", ip);
-  const hit = await getSecret(key);
-  if (hit) return hit;
+  const hit = geoCache.get(ip);
+  if (hit && hit.exp > Date.now()) return hit.geo;
   let geo = null;
   try {
     const j = await fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}?fields=success,city,region,country,connection,latitude,longitude`);
@@ -100,7 +103,11 @@ export async function lookupGeo(ip) {
       if (!j.error) geo = { city: j.city, region: j.region, country: j.country_name, isp: j.org || null, lat: j.latitude, lon: j.longitude };
     } catch { /* unknown */ }
   }
-  if (geo) setSecret(key, geo, 7 * 24 * 3600);
+  if (geo) {
+    geoCache.delete(ip);
+    geoCache.set(ip, { geo, exp: Date.now() + GEO_TTL_MS });
+    if (geoCache.size > GEO_MAX) geoCache.delete(geoCache.keys().next().value); // drop the oldest
+  }
   return geo;
 }
 

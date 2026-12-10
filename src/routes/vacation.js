@@ -7,6 +7,7 @@ import { query } from "../db.js";
 import { SECTIONS, STATUS, sectionLabel, REJECTION_REASONS, arnFromParam, arnPath } from "../constants.js";
 import { techNamesSql, techniciansOfJob } from "../assignments.js";
 import { techniciansFor, assignTechnicians, rejectJobCard } from "../job-actions.js";
+import { assignLog, rejectLog } from "../activity-log.js";
 import { sendVacationOtp } from "../mailer.js";
 import { sameOriginOnly } from "../auth/session-auth.js";
 import {
@@ -31,7 +32,10 @@ const limiter = (limit, message) => rateLimit({
   limit,
   standardHeaders: "draft-8",
   legacyHeaders: false,
-  handler: (req, res) => res.status(429).render("vacation", { ...base(req.vacation), mode: "email", error: message, email: "" }),
+  handler: (req, res) => res.status(429).render("vacation", {
+    ...base(req.vacation), mode: "email", error: message, email: "",
+    maskedEmail: req.vacation ? maskEmail(req.vacation.email) : "", notice: null,
+  }),
 });
 const otpLimiter = limiter(6, "Too many codes requested. Please wait 15 minutes and try again.");
 const verifyLimiter = limiter(15, "Too many attempts. Please wait 15 minutes and try again.");
@@ -289,7 +293,7 @@ router.post("/:token/job/:arn/assign", asyncRoute(async (req, res) => {
   const jc = await loadJob(req, res);
   if (!jc) return;
   try {
-    await assignTechnicians(jc.arn, { technicianIds: [].concat(req.body?.technicianIds ?? []) });
+    await assignTechnicians(jc.arn, { technicianIds: [].concat(req.body?.technicianIds ?? []) }, { log: assignLog(req) });
   } catch (err) {
     if (!err.expose) throw err;
     return renderJob(req, res, jc, { error: err.message, status: err.status });
@@ -301,7 +305,7 @@ router.post("/:token/job/:arn/reject", asyncRoute(async (req, res) => {
   const jc = await loadJob(req, res);
   if (!jc) return;
   try {
-    await rejectJobCard(jc.arn, req.body, `${req.vacation.email} (vacation link)`);
+    await rejectJobCard(jc.arn, req.body, `${req.vacation.email} (vacation link)`, { log: rejectLog(req) });
   } catch (err) {
     if (!err.expose) throw err;
     return renderJob(req, res, await reload(jc), { error: err.message, status: err.status });
