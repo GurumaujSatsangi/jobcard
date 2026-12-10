@@ -201,8 +201,10 @@ outgoing connections to Redis, so Redis is no longer used.
   numbers. It only reads data (and raises the `_all` version once, which
   makes the portal re-read its cached data).
 
-**Compression and browser caching.** Pages, JSON, scripts and styles are sent
-compressed (Brotli or gzip, usually 70-80% smaller). Browsers keep Bootstrap,
+**Compression and browser caching.** Scripts, styles and `/vendor` files are
+sent compressed (Brotli or gzip, usually 70-80% smaller). Pages and JSON are
+left for LiteSpeed to compress: its firewall refuses some compressed pages
+with a blank 403 (set `COMPRESS_ALL=true` where there is no such firewall). Browsers keep Bootstrap,
 icons, the other `/vendor` libraries and images for a week without asking
 again. The portal's own scripts and styles (`/js`, `/css`) are kept too but
 checked on every use (an unchanged file costs a tiny "304 Not Modified"), so

@@ -39,10 +39,14 @@ app.use((_req, res, next) => {
   });
   next();
 });
-// Compress text answers (pages, JSON, scripts, styles, CSV) with gzip: usually
-// 70-80% smaller, which matters most on mobile data and busy Wi-Fi. Images,
-// PDFs and uploads are already compressed and are sent as they are.
-app.use(compression());
+// Compress scripts, styles and vendor files (usually 70-80% smaller).
+// Pages and JSON are left to the web server: on cPanel, LiteSpeed's firewall
+// reads the pages the app sends and refused the (compressed) admin dashboard
+// with a blank 403. LiteSpeed compresses them itself after checking them.
+// Set COMPRESS_ALL=true to compress everything when not behind such a server.
+const compress = compression();
+if (process.env.COMPRESS_ALL === "true") app.use(compress);
+else app.use(["/js", "/css", "/vendor"], compress);
 
 // Key for signed cookies (one-time flash messages), derived from JWT_SECRET.
 const cookieSecret = crypto.createHmac("sha256", process.env.JWT_SECRET ?? "").update("cookie-signing").digest("hex");
